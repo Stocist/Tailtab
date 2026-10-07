@@ -9,6 +9,8 @@ The proxy listens on loopback, where every program on the machine can reach it. 
 
 The token changes every time the host process starts. The extension keeps it in memory and nowhere else, not `storage.local`, not `storage.session`, not the popup, not a log line, and drops it the moment the host disconnects. A restarted worker always meets a new host with a new port and a new token.
 
+This protects the loopback proxy from unauthenticated callers; it is not an OS sandbox. A program that can read this user's Tailscale state/key files or execute the host against that state is outside this protection. Browser-profile separation does not isolate mutually untrusted programs running as the same OS user.
+
 To check by hand while a browser is connected, take the port from the popup:
 
 ```sh
@@ -39,7 +41,13 @@ The login URL comes from the coordination server. The host drops one that is not
 
 After a crash or at worker start, the extension retains the last confirmed routing rules rather than replacing them with empty host status. Chromium parks its mandatory PAC on an unreachable address; Firefox/Zen waits for the saved rules at event-page startup and returns an unreachable SOCKS proxy with a terminating `null`, preventing fallback to a browser-configured proxy. Tailnet names and routed subnet addresses stay off the direct connection, and a selected exit node keeps public proxy traffic blocked as well.
 
-No old proxy port or token is restored. The saved exit-node intent remains selected-but-inactive while the host restores preferences, including when the peer has disappeared entirely. Only a host-confirmed, explicit disconnect or logout disables the retained routing rules. This covers traffic handled by the browser's proxy API, not WebRTC or other non-proxied traffic.
+No old proxy port or token is restored. If saved routing rules cannot be read, browser proxy traffic is conservatively blocked and the snapshot is left untouched; a heartbeat retries the read, and a fresh host-confirmed routing state can recover it. Failed writes are reported separately from proxy-configuration success because restart protection may be incomplete. An unreadable native exit-selection file keeps the host in **Starting**, rather than being interpreted as **None**.
+
+Browser proxy writes are serialized and older asynchronous callbacks are discarded. The host likewise discards status reads that crossed an account/selection change, and delayed preferences cannot replace confirmed exit-node intent. The saved exit-node intent remains selected-but-inactive while the host restores preferences, including when the peer has disappeared entirely. Only a host-confirmed, explicit disconnect or logout disables the retained routing rules. This covers traffic handled by the browser's proxy API, not WebRTC or other non-proxied traffic.
+
+The browser rules normalize hexadecimal IPv4-mapped IPv6 addresses before route checks, matching the host's `netip.Addr.Unmap`; URL canonicalization must not bypass the profile's tailnet or subnet routing.
+
+The local pre-release review and its reproducible checks are recorded in [security-review.md](security-review.md).
 
 ## Known gaps
 

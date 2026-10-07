@@ -44,10 +44,14 @@ let status = { state: "Disconnected", error: "", proxyPort: 0, tailnet: "", warn
 // intent separately so a crash, login transition, or restart cannot erase it.
 let routing = { tailnet: "", subnetRoutes: [], exitNode: "", enabled: true };
 let routingReady = false;
+let routingStorageFailed = false;
+let routingReload = null;
 function exitMode() {
   return !!routing.exitNode;
 }
 let proxyProblem = "";
+let persistenceProblem = "";
+let rulesSaveRevision = 0;
 // Keep the secret token only in memory: never storage, popup messages, or logs.
 // It expires with the native host, so a persisted port-token pair is always stale.
 let proxyToken = "";
@@ -62,6 +66,26 @@ let reconnectTimer = null;
 const popups = new Set();
 // Prevent the startup stale-PAC sweep from erasing a fast host's fresh PAC.
 let proxySettled = Promise.resolve();
+let proxyRevision = 0;
+let proxyWrites = Promise.resolve();
+
+// Serialize browser writes, and discard callbacks from an older desired state.
+// Neither a delayed park nor an old apply may overwrite a newer stop/reconnect.
+function writeProxySetting(revision, value) {
+  const write = proxyWrites.then(() => {
+    if (revision !== proxyRevision) return "";
+    return new Promise((resolve) => {
+      const done = () => {
+        const err = chrome.runtime.lastError;
+        resolve(err && err.message ? err.message : "");
+      };
+      if (value === null) chrome.proxy.settings.clear({ scope: "regular" }, done);
+      else chrome.proxy.settings.set({ scope: "regular", value: value }, done);
+    });
+  }).catch((e) => String(e && e.message || e));
+  proxyWrites = write.then(() => {});
+  return write;
+}
 
 // MV3 sleep drops timers but alarms survive; one minute is Chromium's floor.
 const HEARTBEAT_ALARM = "tailtab-heartbeat";
@@ -81,9 +105,9 @@ if (USE_ON_REQUEST) {
       } catch (e) {
         return { type: "direct" };
       }
-      const proxied = exitMode()
+      const proxied = routingStorageFailed || (exitMode()
         ? tailtabExitModeProxies(host, routing.subnetRoutes)
-        : tailtabIsTailnetHost(host, routing.tailnet, routing.subnetRoutes);
+        : tailtabIsTailnetHost(host, routing.tailnet, routing.subnetRoutes));
       if (!proxied) return { type: "direct" };
       const running = status.state === "Running" && !!status.proxyPort;
       // Never reuse a dead port or send a live credential to the parked target.
@@ -174,16 +198,20 @@ if (!USE_ON_REQUEST && api.webRequest && api.webRequest.onAuthRequired) {
 async function applyProxy() {
   if (USE_ON_REQUEST) return;
   await proxySettled;
-  const port = status.proxyPort;
-  if (!port) return;
+  if (status.state !== "Running" || !status.proxyPort || !routing.enabled) return;
+  const revision = ++proxyRevision;
+  proxyProblem = "Updating the browser's proxy configuration. Routing is not confirmed yet.";
+  pushToPopups();
 
   const control = await new Promise((resolve) =>
     chrome.proxy.settings.get({}, (v) => resolve(v && v.levelOfControl))
   );
+  if (revision !== proxyRevision || status.state !== "Running" || !routing.enabled) return;
+  const port = status.proxyPort;
   // Do not fight policy or another extension for proxy ownership.
-  if (control === "controlled_by_policy" || control === "controlled_by_other_extensions") {
+  if (control === "not_controllable" || control === "controlled_by_policy" || control === "controlled_by_other_extensions") {
     proxyProblem =
-      control === "controlled_by_policy"
+      control !== "controlled_by_other_extensions"
         ? "Proxy settings are locked by policy, so tailtab cannot route tailnet traffic."
         : "Another extension controls the proxy settings, so tailtab cannot route tailnet traffic.";
     pushToPopups();
@@ -201,21 +229,11 @@ async function applyProxy() {
 
   // proxy.settings.set reports rejection only through runtime.lastError during
   // its callback; missing it would falsely report a routed connection.
-  const failure = await new Promise((resolve) =>
-    chrome.proxy.settings.set(
-      {
-        scope: "regular",
-        value: {
-          mode: "pac_script",
-          pacScript: { data: pac, mandatory: true }, // a failing PAC blocks, never falls back to DIRECT
-        },
-      },
-      () => {
-        const err = chrome.runtime.lastError;
-        resolve(err && err.message ? err.message : "");
-      }
-    )
-  );
+  const failure = await writeProxySetting(revision, {
+    mode: "pac_script",
+    pacScript: { data: pac, mandatory: true }, // a failing PAC blocks, never falls back to DIRECT
+  });
+  if (revision !== proxyRevision) return;
   if (failure) {
     proxyProblem = "The browser rejected tailtab's proxy configuration, so tailnet traffic is not routed: " + failure;
     pushToPopups();
@@ -227,7 +245,13 @@ async function applyProxy() {
 
 async function clearProxy() {
   if (USE_ON_REQUEST) return;
-  await new Promise((resolve) => chrome.proxy.settings.clear({ scope: "regular" }, resolve));
+  const revision = ++proxyRevision;
+  const failure = await writeProxySetting(revision, null);
+  if (revision !== proxyRevision) return;
+  if (failure) {
+    proxyProblem = "The browser could not clear tailtab's proxy configuration: " + failure;
+    pushToPopups();
+  }
 }
 
 // When the host disappears unexpectedly, keep the rules but point them at an
@@ -238,26 +262,26 @@ async function clearProxy() {
 const PARKED_HOST = "0.0.0.1";
 const PARKED_PORT = 1;
 async function parkProxy() {
-  if (USE_ON_REQUEST) return;
+  if (USE_ON_REQUEST || status.state === "Running" || !routing.enabled) return;
+  const revision = ++proxyRevision;
   const control = await new Promise((resolve) =>
     chrome.proxy.settings.get({}, (v) => resolve(v && v.levelOfControl))
   );
-  if (control === "controlled_by_policy" || control === "controlled_by_other_extensions") return;
+  if (revision !== proxyRevision || status.state === "Running" || !routing.enabled) return;
+  if (control === "not_controllable" || control === "controlled_by_policy" || control === "controlled_by_other_extensions") return;
   let pac;
   try {
-    pac = tailtabBuildPac(PARKED_PORT, routing.tailnet, exitMode(), routing.subnetRoutes, PARKED_HOST);
+    pac = routingStorageFailed
+      ? 'function FindProxyForURL(url, host) { return "PROXY 0.0.0.1:1"; }'
+      : tailtabBuildPac(PARKED_PORT, routing.tailnet, exitMode(), routing.subnetRoutes, PARKED_HOST);
   } catch (e) {
     // Keep the existing mandatory PAC rather than opening direct traffic.
     proxyProblem = "tailtab could not park its proxy configuration: " + e.message;
     pushToPopups();
     return;
   }
-  const failure = await new Promise((resolve) =>
-    chrome.proxy.settings.set({ scope: "regular", value: { mode: "pac_script", pacScript: { data: pac, mandatory: true } } }, () => {
-      const err = chrome.runtime.lastError;
-      resolve(err && err.message ? err.message : "");
-    })
-  );
+  const failure = await writeProxySetting(revision, { mode: "pac_script", pacScript: { data: pac, mandatory: true } });
+  if (revision !== proxyRevision) return;
   if (failure) {
     proxyProblem = "The browser rejected tailtab's proxy configuration: " + failure;
     pushToPopups();
@@ -285,19 +309,30 @@ async function dropStaleProxy() {
       st = saved && saved.status;
     }
     // A fast host or confirmed user stop must win over an older snapshot.
-    if (st && typeof st === "object" && routing === inherited) {
-      routing = {
-        tailnet: typeof st.tailnet === "string" ? st.tailnet : "",
-        subnetRoutes: Array.isArray(st.subnetRoutes) ? st.subnetRoutes : [],
-        exitNode: typeof st.exitNode === "string" ? st.exitNode : "",
-        enabled: st.enabled !== false,
-      };
-      if (status.state === "Disconnected") {
-        status = Object.assign({}, status, { tailnet: routing.tailnet, subnetRoutes: routing.subnetRoutes, exitNode: routing.exitNode });
+    if (routing === inherited) {
+      if (st && typeof st === "object") {
+        routing = {
+          tailnet: typeof st.tailnet === "string" ? st.tailnet : "",
+          subnetRoutes: Array.isArray(st.subnetRoutes) ? st.subnetRoutes : [],
+          exitNode: typeof st.exitNode === "string" ? st.exitNode : "",
+          enabled: st.enabled !== false,
+        };
+        if (status.state === "Disconnected") {
+          status = Object.assign({}, status, { tailnet: routing.tailnet, subnetRoutes: routing.subnetRoutes, exitNode: routing.exitNode });
+        }
       }
+      if (routingStorageFailed) proxyProblem = "";
+      routingStorageFailed = false;
     }
   } catch (e) {
+    if (routing === inherited) {
+      // Do not guess split mode or overwrite unreadable saved exit/subnet rules.
+      routingStorageFailed = true;
+      proxyProblem = "Saved routing rules could not be loaded. Browsing is blocked until storage recovers or the host confirms its routing state.";
+      pushToPopups();
+    }
   }
+  if (status.state === "Running" && status.proxyPort) return;
   if (routing.enabled) await parkProxy();
   else await clearProxy();
 }
@@ -447,6 +482,8 @@ function setStatus(next) {
   const isRunning = next.state === "Running";
   const stoppedByUser = pendingStopState && next.state === pendingStopState;
   if (isRunning) {
+    if (routingStorageFailed) proxyProblem = "";
+    routingStorageFailed = false;
     routing = { tailnet: next.tailnet || "", subnetRoutes: next.subnetRoutes || [], exitNode: next.exitNode || "", enabled: true };
     // Rewrite whenever an embedded PAC input changes.
     if (
@@ -460,6 +497,8 @@ function setStatus(next) {
     }
   } else if (stoppedByUser) {
     // Only host-confirmed, explicit stops disable the retained rules.
+    if (routingStorageFailed) proxyProblem = "";
+    routingStorageFailed = false;
     routing = Object.assign({}, routing, { enabled: false });
     clearProxy();
   } else if (wasRunning) {
@@ -523,7 +562,7 @@ function iconState() {
   const st = status;
   if (!nativePort || st.state === "Disconnected") return "attention";
   if (st.state === "Running") {
-    if (proxyProblem) return "blocked";
+    if (proxyProblem || persistenceProblem) return "blocked";
     if (st.exitNode && !st.exitNodeActive) return "blocked";
     return "connected";
   }
@@ -550,7 +589,7 @@ function updateIcon() {
 
 function pushToPopups() {
   updateIcon();
-  const payload = { status: status, proxyProblem: proxyProblem, browser: BROWSER, connected: !!nativePort, hostProblem: hostProblem, build: BUILD };
+  const payload = { status: status, proxyProblem: proxyProblem || persistenceProblem, browser: BROWSER, connected: !!nativePort, hostProblem: hostProblem, build: BUILD };
   for (const port of popups) {
     try {
       port.postMessage(payload);
@@ -565,16 +604,31 @@ function pushToPopups() {
 function saveRulesSnapshot() {
   // Startup may still be reading the previous snapshot. Do not overwrite it
   // with empty NoState/Starting data before those rules have been recovered.
-  if (!routingReady) return;
+  if (!routingReady || routingStorageFailed) return;
+  const revision = ++rulesSaveRevision;
+  const failed = () => {
+    if (revision !== rulesSaveRevision) return;
+    persistenceProblem = "Routing rules could not be saved. Keep this browser open until storage recovers; restart protection may be incomplete.";
+    pushToPopups();
+  };
   try {
-    api.storage.local.set({ rules: routing });
+    Promise.resolve(api.storage.local.set({ rules: routing })).then(() => {
+      if (revision === rulesSaveRevision && persistenceProblem) {
+        persistenceProblem = "";
+        pushToPopups();
+      }
+    }, failed);
   } catch (e) {
+    failed();
   }
 }
 
 function saveStatus() {
   try {
-    if (api.storage && api.storage.session) api.storage.session.set({ status: status });
+    if (api.storage && api.storage.session) {
+      const saved = api.storage.session.set({ status: status });
+      if (saved && saved.catch) saved.catch(() => {}); // The durable rules are authoritative.
+    }
   } catch (e) {
   }
 }
@@ -607,10 +661,29 @@ if (api.alarms) {
   api.alarms.onAlarm.addListener((alarm) => {
     if (!alarm || alarm.name !== HEARTBEAT_ALARM) return;
     if (!nativePort) connect();
+    if (!profileID) initializeProfile();
+    if (routingStorageFailed && !routingReload) {
+      routingReload = dropStaleProxy().then(() => {
+        saveRulesSnapshot();
+        pushToPopups();
+      }).catch(() => {}).finally(() => { routingReload = null; });
+    }
   });
 }
 
-Promise.all([loadProfileID(), loadControlURL(), proxySettled]).then(([id]) => {
-  profileID = id;
-  sendInit();
-});
+let initializingProfile = false;
+async function initializeProfile() {
+  if (profileID || initializingProfile) return;
+  initializingProfile = true;
+  try {
+    const [id] = await Promise.all([loadProfileID(), loadControlURL(), proxySettled]);
+    profileID = id;
+    sendInit();
+  } catch (e) {
+    proxyProblem = "The saved browser profile could not be loaded. Tailtab will retry without creating a replacement identity.";
+    pushToPopups();
+  } finally {
+    initializingProfile = false;
+  }
+}
+initializeProfile();

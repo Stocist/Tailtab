@@ -1,6 +1,34 @@
 // Gecko calls these routing predicates directly; Chromium embeds them in PAC.
 // In split mode, public traffic stays DIRECT when the native host fails.
 
+// URL parsers canonicalize mapped IPv6 into hexadecimal (for example,
+// ::ffff:100.64.0.1 becomes ::ffff:6440:1). Match netip.Addr.Unmap for both
+// spellings before range/route checks. PAC embeds this self-contained helper.
+function tailtabUnmapIPv4(h) {
+  var dotted = h.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (dotted) return dotted[1];
+  if (h.indexOf(":") === -1 || h.indexOf(".") !== -1) return h;
+  var halves = h.split("::");
+  if (halves.length > 2) return h;
+  var head = halves[0] ? halves[0].split(":") : [];
+  var tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  if (halves.length === 1 && head.length !== 8) return h;
+  if (halves.length === 2 && head.length + tail.length > 7) return h;
+  var groups = head.slice();
+  if (halves.length === 2) {
+    while (groups.length + tail.length < 8) groups.push("0");
+  }
+  groups = groups.concat(tail);
+  for (var i = 0; i < groups.length; i++) {
+    if (!/^[0-9a-f]{1,4}$/.test(groups[i])) return h;
+    groups[i] = parseInt(groups[i], 16);
+  }
+  for (var j = 0; j < 5; j++) if (groups[j] !== 0) return h;
+  if (groups[5] !== 0xffff) return h;
+  return Math.floor(groups[6] / 256) + "." + (groups[6] % 256) + "." +
+    Math.floor(groups[7] / 256) + "." + (groups[7] % 256);
+}
+
 // PAC embeds this function, so keep it self-contained and ASCII. Malformed
 // routes are ignored, never widened, in parity with the host parser.
 function tailtabInRoutes(h, routes) {
@@ -116,9 +144,7 @@ function tailtabIsTailnetHost(host, tailnetDomain, routes) {
   if (h === "") return false;
   if (h.indexOf("%") !== -1) return false; // a zoned address, refused by hostAddr too
 
-  // Match netip.Unmap before applying IPv4 rules.
-  var mapped = h.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-  if (mapped) h = mapped[1];
+  h = tailtabUnmapIPv4(h);
 
   // Never proxy the loopback: the proxy itself lives there.
   if (h === "localhost" || h === "::1") return false;
@@ -172,8 +198,7 @@ function tailtabExitModeProxies(host, routes) {
   if (h === "") return false;
   if (h.indexOf("%") !== -1) return false; // a zoned address, refused by hostAddr too
 
-  var mapped = h.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-  if (mapped) h = mapped[1];
+  h = tailtabUnmapIPv4(h);
 
   if (h === "localhost") return false;
   if (h.length > 10 && h.slice(-10) === ".localhost") return false;
@@ -239,6 +264,8 @@ function tailtabBuildPac(port, tailnetDomain, exitMode, routes, proxyHost) {
   if (exitMode) {
     // Browser and host must derive exit mode from the same selected-node field.
     pac =
+      tailtabUnmapIPv4.toString() +
+      "\n" +
       tailtabInRoutes.toString() +
       "\n" +
       tailtabExitModeProxies.toString() +
@@ -249,6 +276,8 @@ function tailtabBuildPac(port, tailnetDomain, exitMode, routes, proxyHost) {
       " : \"DIRECT\";\n}\n";
   } else {
     pac =
+      tailtabUnmapIPv4.toString() +
+      "\n" +
       tailtabInRoutes.toString() +
       "\n" +
       tailtabIsTailnetHost.toString() +

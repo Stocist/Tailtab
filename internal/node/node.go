@@ -137,10 +137,14 @@ type Node struct {
 	controlURL string
 	notes      []string
 	// exitRestored records successful restoration for the current activation.
-	exitRestored    map[string]bool
-	accountChanging bool
-	started         bool
-	st              Status
+	exitRestored map[string]bool
+	// Confirmed per-account intent, including an explicit empty selection.
+	exitSelections map[string]string
+	// Discard LocalAPI reads that crossed a selection/account transition.
+	routingGeneration uint64
+	accountChanging   bool
+	started           bool
+	st                Status
 }
 
 // New returns a Node that calls onChange whenever its status changes.
@@ -152,8 +156,9 @@ func New(onChange func(Status)) *Node {
 }
 
 const (
-	controlURLFile = "control-url"
-	exitNodeFile   = "exit-node"
+	controlURLFile     = "control-url"
+	exitNodeFile       = "exit-node"
+	exitStateReadError = "The saved exit-node selection could not be read; routing remains paused."
 )
 
 var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -476,6 +481,7 @@ func (n *Node) wantLogin() bool {
 func (n *Node) refresh(ctx context.Context) bool {
 	n.mu.Lock()
 	read := n.readStatus
+	generation := n.routingGeneration
 	n.mu.Unlock()
 	if read == nil {
 		return false
@@ -503,6 +509,9 @@ func (n *Node) refresh(ctx context.Context) bool {
 	}
 	var restore, account string
 	changed := n.update(func(st *Status) {
+		if generation != n.routingGeneration {
+			return // This snapshot belongs to an earlier routing lifecycle.
+		}
 		if haveAccounts {
 			current := activeAccountID(accounts)
 			if current != activeAccountID(st.Accounts) {
@@ -510,6 +519,7 @@ func (n *Node) refresh(ctx context.Context) bool {
 				st.ExitNode = ""
 				st.ExitNodeActive = false
 				delete(n.exitRestored, current)
+				delete(n.exitSelections, current)
 			}
 			st.Accounts = accounts
 		}
@@ -754,10 +764,41 @@ func (n *Node) keepExitIntent(st *Status) {
 		// too. Starting keeps the extension's inherited kill switch parked.
 		st.State = ipn.Starting.String()
 	}
-	if st.ExitNode == "" && account != "" {
-		if id := readStateFile(n.dir, exitNodeFileFor(account)); id != "" {
+	if account != "" {
+		id, known := n.exitSelections[account]
+		if !known && n.dir != "" {
+			name := exitNodeFileFor(account)
+			var data []byte
+			var err error
+			if name == "" {
+				err = errors.New("invalid account id")
+			} else {
+				data, err = os.ReadFile(filepath.Join(n.dir, name))
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				// An unreadable selection is not None. Retry on the next update
+				// without publishing Running or exposing the state path.
+				st.State = ipn.Starting.String()
+				st.ExitNodeActive = false
+				st.Error = exitStateReadError
+				return
+			}
+			id = strings.TrimSpace(string(data))
+			if n.exitSelections == nil {
+				n.exitSelections = map[string]string{}
+			}
+			n.exitSelections[account], known = id, true
+			if st.Error == exitStateReadError {
+				st.Error = ""
+			}
+		}
+		if known {
+			// Delayed prefs may still name the old exit after a successful edit.
+			// They cannot replace confirmed intent or resurrect explicit None.
+			if st.ExitNode != id || id == "" {
+				st.ExitNodeActive = false
+			}
 			st.ExitNode = id
-			st.ExitNodeActive = false
 		}
 	}
 	if st.State != ipn.Running.String() {
@@ -856,6 +897,7 @@ func (n *Node) SetExitNode(id string) error {
 	// have raced the edit, but it must not resurrect the previous selection.
 	var saveErr error
 	n.update(func(st *Status) {
+		n.routingGeneration++
 		account := activeAccountID(st.Accounts)
 		if account != "" {
 			if err := writeStateFile(n.dir, exitNodeFileFor(account), id); err != nil {
@@ -866,6 +908,10 @@ func (n *Node) SetExitNode(id string) error {
 				n.exitRestored = map[string]bool{}
 			}
 			n.exitRestored[account] = true
+			if n.exitSelections == nil {
+				n.exitSelections = map[string]string{}
+			}
+			n.exitSelections[account] = id
 		}
 		if st.ExitNode != id || id == "" {
 			st.ExitNodeActive = false
@@ -909,6 +955,7 @@ func (n *Node) SwitchAccount(id string) error {
 	n.exitMu.Lock()
 	defer n.finishAccountChange()
 	n.update(func(st *Status) {
+		n.routingGeneration++
 		n.accountChanging = true
 		n.clearAccountState(st)
 		n.loginRequested = false
@@ -922,7 +969,10 @@ func (n *Node) SwitchAccount(id string) error {
 // finishAccountChange releases preference restoration only after the backend
 // operation has finished, then reads the actual active account (also on error).
 func (n *Node) finishAccountChange() {
-	n.update(func(st *Status) { n.accountChanging = false })
+	n.update(func(st *Status) {
+		n.routingGeneration++
+		n.accountChanging = false
+	})
 	n.exitMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -992,6 +1042,7 @@ func (n *Node) AddAccount(controlURL string) error {
 	n.exitMu.Lock()
 	defer n.finishAccountChange()
 	n.update(func(st *Status) {
+		n.routingGeneration++
 		n.accountChanging = true
 		n.clearAccountState(st)
 		n.loginRequested = false

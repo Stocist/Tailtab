@@ -69,7 +69,13 @@ function makeEnv(options) {
     },
     storage: {
       local: {
-        get: async () => Object.assign({ profileID: "0f8fad5b-d9cb-469f-a165-70867728950e" }, opts.local || {}),
+        get: async (key) => {
+          if (opts.localGet) {
+            const value = await opts.localGet(key);
+            if (value !== undefined) return value;
+          }
+          return Object.assign({ profileID: "0f8fad5b-d9cb-469f-a165-70867728950e" }, opts.local || {});
+        },
         set: async (v) => { log.localSet.push(v); },
       },
       session: {
@@ -193,6 +199,10 @@ function makeFirefoxEnv(options) {
     storage: {
       local: {
         get: async (key) => {
+          if (opts.localGet) {
+            const value = await opts.localGet(key);
+            if (value !== undefined) return value;
+          }
           if (key === "rules" && opts.rulesPromise) return opts.rulesPromise;
           return Object.assign({ profileID: "0f8fad5b-d9cb-469f-a165-70867728950e" }, opts.local || {});
         },
@@ -244,6 +254,7 @@ function makeFirefoxEnv(options) {
       if (!t) throw new Error("no timer was scheduled");
       t.fn();
     },
+    fireAlarm(name) { browserApi.alarms.onAlarm._fire({ name: name }); },
     resolve(url) {
       if (!log.onRequest) throw new Error("no proxy.onRequest listener was registered");
       return log.onRequest({ url: url });
@@ -2037,6 +2048,202 @@ test("a real error ends the wait for a login link", () => {
   needsLogin({ authURL: "https://login.tailscale.com/a/4" });
   eq(ui.opened, [], "a link nobody is waiting for is offered, not opened");
   eq(ui.els.login.hidden, false, "the Log in button is offered");
+});
+
+test("a delayed Chromium park cannot overwrite the recovered host configuration", async () => {
+  const env = makeEnv();
+  await flush();
+  env.status(EXIT_RUNNING);
+  await flush();
+  const pending = [];
+  env.ctx.chrome.proxy.settings.get = (_details, cb) => pending.push(cb);
+  env.disconnect();
+  await flush();
+  env.runNextTimer();
+  env.status(Object.assign({}, EXIT_RUNNING, { proxyPort: 2222 }));
+  await flush();
+  const olderPark = pending.shift();
+  const newerApply = pending.shift();
+  newerApply({ levelOfControl: "controlled_by_this_extension" });
+  await flush();
+  olderPark({ levelOfControl: "controlled_by_this_extension" });
+  await flush();
+  eq(env.log.set[env.log.set.length - 1], "PROXY 127.0.0.1:2222", "the late park is discarded");
+});
+
+test("a delayed Chromium apply cannot undo a confirmed disconnect", async () => {
+  const env = makeEnv();
+  await flush();
+  env.status(EXIT_RUNNING);
+  await flush();
+  const before = env.log.set.length;
+  const pending = [];
+  env.ctx.chrome.proxy.settings.get = (_details, cb) => pending.push(cb);
+  env.status(Object.assign({}, EXIT_RUNNING, { proxyPort: 3333 }));
+  await flush();
+  env.popup("down");
+  env.status({ state: "Stopped" });
+  await flush();
+  pending.shift()({ levelOfControl: "controlled_by_this_extension" });
+  await flush();
+  eq(env.log.clear, ["regular"], "the explicit disconnect takes effect");
+  eq(env.log.set.length, before, "the old apply cannot reinstall a proxy after it");
+});
+
+test("Chromium serializes outstanding settings writes before installing the latest exit rules", async () => {
+  const env = makeEnv();
+  await flush();
+  const originalSet = env.ctx.chrome.proxy.settings.set;
+  const pending = [];
+  env.ctx.chrome.proxy.settings.set = (details, cb) => {
+    originalSet(details);
+    pending.push(cb);
+  };
+  env.status(RUNNING);
+  await flush();
+  eq(pending.length, 1, "the first settings write is in flight");
+  env.status(EXIT_RUNNING);
+  await flush();
+  eq(pending.length, 1, "the second write waits for the first to finish");
+  pending.shift()();
+  await flush();
+  eq(pending.length, 1, "the latest exit-mode write follows it");
+  pending.shift()();
+  await flush();
+  const find = vm.runInNewContext(env.log.lastPac + "\nFindProxyForURL", {});
+  eq(find("https://github.com/", "github.com"), "PROXY 127.0.0.1:64378", "the final configuration carries public traffic through the proxy");
+});
+
+test("unreadable saved rules fail closed without overwriting the snapshot, then retry", async () => {
+  for (const make of [makeEnv, makeFirefoxEnv]) {
+    let failing = true;
+    const opts = {
+      levelOfControl: "controlled_by_this_extension",
+      localGet: async (key) => {
+        if (key !== "rules") return undefined;
+        if (failing) throw new Error("storage temporarily unavailable");
+        return { rules: { tailnet: "corp.example.com", subnetRoutes: ["10.42.0.0/16"], exitNode: "saved-exit" } };
+      },
+    };
+    const env = make(opts);
+    await flush();
+    eq(env.log.localSet.filter((v) => v.rules), [], "failed reads cannot replace saved rules with empty split mode");
+    if (env.resolve) eq(env.resolve("https://github.com/")[0].host, "0.0.0.1", "Firefox blocks public traffic while routing intent is unknown");
+    else {
+      const find = vm.runInNewContext(env.log.lastPac + "\nFindProxyForURL", {});
+      eq(find("https://github.com/", "github.com"), "PROXY 0.0.0.1:1", "Chromium blocks public traffic while routing intent is unknown");
+    }
+    failing = false;
+    env.fireAlarm("tailtab-heartbeat");
+    await flush();
+    const rules = env.log.localSet.filter((v) => v.rules).pop().rules;
+    eq(rules.exitNode, "saved-exit", "the retry recovers the saved exit selection");
+    eq(rules.subnetRoutes, ["10.42.0.0/16"], "the retry recovers the saved subnet routes");
+  }
+});
+
+test("fresh host confirmation can recover from an unreadable routing snapshot", async () => {
+  const env = makeFirefoxEnv({ localGet: async (key) => { if (key === "rules") throw new Error("storage unavailable"); } });
+  await flush();
+  eq(env.resolve("https://github.com/")[0].host, "0.0.0.1", "unknown routing intent is blocked");
+  env.status(RUNNING_AUTH);
+  eq(env.resolve("https://github.com/"), { type: "direct" }, "confirmed split mode is safe to use");
+  eq(env.resolve("http://wiki/")[0].password, TOKEN, "the current credential is used only for the live host");
+});
+
+test("profile storage errors never generate a replacement identity and are retried", async () => {
+  let failing = true;
+  const env = makeFirefoxEnv({ localGet: async (key) => {
+    if (key === "profileID" && failing) throw new Error("profile storage unavailable");
+    return undefined;
+  } });
+  await flush();
+  eq(env.log.sentFull.filter((m) => m.cmd === "init"), [], "no init is sent with a guessed identity");
+  eq(env.log.localSet.filter((v) => v.profileID), [], "no new profile ID is written");
+  failing = false;
+  env.fireAlarm("tailtab-heartbeat");
+  await flush();
+  const init = env.log.sentFull.find((m) => m.cmd === "init");
+  eq(init.profileID, "0f8fad5b-d9cb-469f-a165-70867728950e", "the original profile ID is recovered");
+});
+
+test("canonical IPv4-mapped URLs retain the profile's tailnet and subnet routing", async () => {
+  const env = makeFirefoxEnv();
+  await flush();
+  env.status(Object.assign({}, RUNNING_AUTH, { subnetRoutes: ["10.42.0.0/16"] }));
+  for (const url of ["http://[::ffff:100.64.0.1]/", "http://[::ffff:10.42.7.1]/"]) {
+    eq(env.resolve(url)[0].host, "127.0.0.1", url + " uses the profile's node after URL normalization");
+  }
+  env.status(EXIT_RUNNING);
+  eq(env.resolve("http://[::ffff:127.0.0.1]/"), { type: "direct" }, "mapped loopback still stays local");
+
+  const rules = rulesContext();
+  const find = vm.runInNewContext(rules.tailtabBuildPac(64378, "", false, ["10.42.0.0/16"]) + "\nFindProxyForURL", {});
+  const host = new URL("http://[::ffff:10.42.7.1]/").hostname;
+  eq(find("http://[::ffff:10.42.7.1]/", host), "PROXY 127.0.0.1:64378", "Chromium's generated PAC has the same normalization helper");
+});
+
+test("seeded crash/recovery sequences retain routing intent and never persist credentials", async () => {
+  const env = makeFirefoxEnv();
+  await flush();
+  let seed = 0x51a7e;
+  const next = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return seed >>> 0; };
+  let exitSelected = false;
+  let port = 2000;
+  for (let i = 0; i < 250; i++) {
+    const mode = next() % 4;
+    const token = "security-round-token-" + i;
+    exitSelected = !!(next() & 1);
+    env.status(Object.assign({}, RUNNING, { proxyPort: ++port, proxyToken: token, exitNode: exitSelected ? "saved-exit" : "", subnetRoutes: ["10.42.0.0/16"] }));
+    if (mode === 0) {
+      env.disconnect();
+      env.runNextTimer();
+    } else {
+      env.status({ state: ["Starting", "NeedsLogin", "Stopped"][mode - 1], proxyPort: port, proxyToken: token });
+    }
+    const subnet = env.resolve("http://[::ffff:10.42.7.1]/");
+    eq(subnet, [{ type: "socks", host: "0.0.0.1", port: 1, proxyDNS: true }, null], "routed subnet remains parked in every unconfirmed transition");
+    const publicRoute = env.resolve("https://github.com/");
+    if (exitSelected) eq(publicRoute, subnet, "exit intent blocks public traffic during recovery");
+    else eq(publicRoute, { type: "direct" }, "ordinary split browsing is unaffected");
+  }
+  if (JSON.stringify([env.log.localSet, env.log.sessionSet]).includes("security-round-token-")) {
+    throw new Error("a crash/recovery credential was persisted");
+  }
+});
+
+test("storage write failures remain reported after proxy setup and recover without disclosing credentials", async () => {
+  for (const make of [makeEnv, makeFirefoxEnv]) {
+    const env = make();
+    await flush();
+    const api = env.ctx.browser || env.ctx.chrome;
+    api.storage.local.set = async () => { throw new Error("write failed"); };
+    api.storage.session.set = async () => { throw new Error("write failed"); };
+    env.status(RUNNING_AUTH);
+    await flush();
+    const problem = vm.runInContext("persistenceProblem", env.ctx);
+    if (!problem.includes("could not be saved") || problem.includes(TOKEN)) throw new Error("the storage failure was swallowed or disclosed a credential");
+    if (env.resolve) eq(env.resolve("http://wiki/")[0].password, TOKEN, "live routing survives an optional persistence failure");
+    else {
+      env.openPopup();
+      if (!env.popupMessages[env.popupMessages.length - 1].proxyProblem.includes("could not be saved")) {
+        throw new Error("successful Chromium proxy setup hid the persistence warning");
+      }
+    }
+    api.storage.local.set = async () => {};
+    env.status(RUNNING_AUTH);
+    await flush();
+    eq(vm.runInContext("persistenceProblem", env.ctx), "", "a successful retry clears the warning");
+  }
+});
+
+test("Chromium recognizes the actual policy-locked levelOfControl value", async () => {
+  const env = makeEnv({ levelOfControl: "not_controllable" });
+  await flush();
+  env.status(EXIT_RUNNING);
+  await flush();
+  eq(env.log.set, [], "no write is attempted against policy");
+  if (!vm.runInContext("proxyProblem", env.ctx).includes("locked by policy")) throw new Error("policy ownership was not reported");
 });
 
 (async () => {
