@@ -54,7 +54,8 @@ let proxyProblem = "";
 let routingReadProblem = "";
 let profileProblem = "";
 let persistenceProblem = "";
-let rulesSaveRevision = 0;
+let savedRules = "";
+let pendingRulesSave = null;
 // Keep the secret token only in memory: never storage, popup messages, or logs.
 // It expires with the native host, so a persisted port-token pair is always stale.
 let proxyToken = "";
@@ -198,51 +199,51 @@ if (!USE_ON_REQUEST && api.webRequest && api.webRequest.onAuthRequired) {
   );
 }
 
-async function applyProxy() {
-  if (USE_ON_REQUEST) return;
-  await proxySettled;
-  if (status.state !== "Running" || !status.proxyPort || !routing.enabled) return;
-  const revision = ++proxyRevision;
-  proxyProblem = "Updating the browser's proxy configuration. Routing is not confirmed yet.";
-  pushToPopups();
+function applyProxy() { return configureProxy(false); }
+function parkProxy() { return configureProxy(true); }
 
-  const control = await new Promise((resolve) =>
-    chrome.proxy.settings.get({}, (v) => resolve(v && v.levelOfControl))
-  );
-  if (revision !== proxyRevision || status.state !== "Running" || !routing.enabled) return;
-  const port = status.proxyPort;
-  // Do not fight policy or another extension for proxy ownership.
-  if (control === "not_controllable" || control === "controlled_by_policy" || control === "controlled_by_other_extensions") {
-    proxyProblem =
-      control !== "controlled_by_other_extensions"
-        ? "Proxy settings are locked by policy, so tailtab cannot route tailnet traffic."
-        : "Another extension controls the proxy settings, so tailtab cannot route tailnet traffic.";
+function proxyControlProblem(control) {
+  if (control === "controlled_by_other_extensions") return "Another extension controls the proxy settings, so tailtab cannot route tailnet traffic.";
+  if (control === "not_controllable" || control === "controlled_by_policy") return "Proxy settings are locked by policy, so tailtab cannot route tailnet traffic.";
+  return "";
+}
+
+async function configureProxy(parked) {
+  if (USE_ON_REQUEST) return;
+  // Startup itself parks the inherited PAC, so only live applies may wait for
+  // startup to settle. Waiting here while parking would deadlock startup.
+  if (!parked) await proxySettled;
+  const wanted = () => routing.enabled && (parked ? status.state !== "Running" : status.state === "Running" && !!status.proxyPort);
+  if (!wanted()) return;
+  const revision = ++proxyRevision;
+  if (!parked) {
+    proxyProblem = "Updating the browser's proxy configuration. Routing is not confirmed yet.";
     pushToPopups();
+  }
+  const control = await new Promise((resolve) => chrome.proxy.settings.get({}, (v) => resolve(v && v.levelOfControl)));
+  if (revision !== proxyRevision || !wanted()) return;
+  const controlProblem = proxyControlProblem(control);
+  if (controlProblem) {
+    if (!parked) { proxyProblem = controlProblem; pushToPopups(); }
     return;
   }
-  // Report PAC build failures rather than claiming traffic is routed.
   let pac;
   try {
-    pac = tailtabBuildPac(port, routing.tailnet, exitMode(), routing.subnetRoutes);
+    pac = parked && routingStorageFailed
+      ? 'function FindProxyForURL(url, host) { return "PROXY 0.0.0.1:1"; }'
+      : tailtabBuildPac(parked ? PARKED_PORT : status.proxyPort, routing.tailnet, exitMode(), routing.subnetRoutes, parked ? PARKED_HOST : undefined);
   } catch (e) {
-    proxyProblem = "tailtab could not build a proxy script, so tailnet traffic is not routed: " + e.message;
+    // Preserve the existing mandatory PAC on failure; never clear to DIRECT.
+    proxyProblem = (parked ? "tailtab could not park its proxy configuration: " : "tailtab could not build a proxy script, so tailnet traffic is not routed: ") + e.message;
     pushToPopups();
     return;
   }
-
-  // proxy.settings.set reports rejection only through runtime.lastError during
-  // its callback; missing it would falsely report a routed connection.
   const failure = await writeProxySetting(revision, {
     mode: "pac_script",
-    pacScript: { data: pac, mandatory: true }, // a failing PAC blocks, never falls back to DIRECT
+    pacScript: { data: pac, mandatory: true },
   });
   if (revision !== proxyRevision) return;
-  if (failure) {
-    proxyProblem = "The browser rejected tailtab's proxy configuration, so tailnet traffic is not routed: " + failure;
-    pushToPopups();
-    return;
-  }
-  proxyProblem = "";
+  proxyProblem = failure ? "The browser rejected tailtab's proxy configuration" + (parked ? ": " : ", so tailnet traffic is not routed: ") + failure : "";
   pushToPopups();
 }
 
@@ -262,12 +263,11 @@ if (!USE_ON_REQUEST && api.proxy.settings.onChange) {
     if (!change || change.incognitoSpecific) return;
     const control = change.levelOfControl;
     if (control === "controlled_by_this_extension") return;
-    if (control === "not_controllable" || control === "controlled_by_other_extensions") {
+    const problem = proxyControlProblem(control);
+    if (problem) {
       proxyRevision++; // A delayed successful write cannot hide lost ownership.
       if (routing.enabled && status.state === "Running") {
-        proxyProblem = control === "not_controllable"
-          ? "Proxy settings are locked by policy, so tailtab cannot route tailnet traffic."
-          : "Another extension controls the proxy settings, so tailtab cannot route tailnet traffic.";
+        proxyProblem = problem;
         pushToPopups();
       }
       return;
@@ -286,31 +286,6 @@ if (!USE_ON_REQUEST && api.proxy.settings.onChange) {
 // Windows, while this address fails immediately on every platform.
 const PARKED_HOST = "0.0.0.1";
 const PARKED_PORT = 1;
-async function parkProxy() {
-  if (USE_ON_REQUEST || status.state === "Running" || !routing.enabled) return;
-  const revision = ++proxyRevision;
-  const control = await new Promise((resolve) =>
-    chrome.proxy.settings.get({}, (v) => resolve(v && v.levelOfControl))
-  );
-  if (revision !== proxyRevision || status.state === "Running" || !routing.enabled) return;
-  if (control === "not_controllable" || control === "controlled_by_policy" || control === "controlled_by_other_extensions") return;
-  let pac;
-  try {
-    pac = routingStorageFailed
-      ? 'function FindProxyForURL(url, host) { return "PROXY 0.0.0.1:1"; }'
-      : tailtabBuildPac(PARKED_PORT, routing.tailnet, exitMode(), routing.subnetRoutes, PARKED_HOST);
-  } catch (e) {
-    // Keep the existing mandatory PAC rather than opening direct traffic.
-    proxyProblem = "tailtab could not park its proxy configuration: " + e.message;
-    pushToPopups();
-    return;
-  }
-  const failure = await writeProxySetting(revision, { mode: "pac_script", pacScript: { data: pac, mandatory: true } });
-  if (revision !== proxyRevision) return;
-  proxyProblem = failure ? "The browser rejected tailtab's proxy configuration: " + failure : "";
-  pushToPopups();
-}
-
 // Chromium persists PAC settings across worker restarts, but the native host
 // does not survive. Park any inherited PAC until the new host is Running.
 async function dropStaleProxy() {
@@ -635,21 +610,25 @@ function saveRulesSnapshot() {
   // Startup may still be reading the previous snapshot. Do not overwrite it
   // with empty NoState/Starting data before those rules have been recovered.
   if (!routingReady || routingStorageFailed) return;
-  const revision = ++rulesSaveRevision;
-  const failed = () => {
-    if (revision !== rulesSaveRevision) return;
-    persistenceProblem = "Routing rules could not be saved. Keep this browser open until storage recovers; restart protection may be incomplete.";
-    pushToPopups();
+  const snapshot = JSON.stringify(routing);
+  if (pendingRulesSave && pendingRulesSave.snapshot === snapshot) return;
+  if (!pendingRulesSave && savedRules === snapshot) return;
+  // An intervening pending write must still be superseded, even when returning
+  // to the last saved rules (A -> pending B -> A). Failures remain retryable.
+  const write = { snapshot: snapshot };
+  pendingRulesSave = write;
+  savedRules = ""; // A superseded write may still commit; only the latest success is authoritative.
+  const finish = (failed) => {
+    if (pendingRulesSave !== write) return;
+    pendingRulesSave = null;
+    if (!failed) savedRules = snapshot;
+    const problem = failed ? "Routing rules could not be saved. Keep this browser open until storage recovers; restart protection may be incomplete." : "";
+    if (persistenceProblem !== problem) { persistenceProblem = problem; pushToPopups(); }
   };
   try {
-    Promise.resolve(api.storage.local.set({ rules: routing })).then(() => {
-      if (revision === rulesSaveRevision && persistenceProblem) {
-        persistenceProblem = "";
-        pushToPopups();
-      }
-    }, failed);
+    Promise.resolve(api.storage.local.set({ rules: routing })).then(() => finish(false), () => finish(true));
   } catch (e) {
-    failed();
+    finish(true);
   }
 }
 

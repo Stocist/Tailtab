@@ -583,7 +583,7 @@ func (n *Node) wantLogin() bool {
 // Latest-started wins: even a failed newer read must not revive an older result.
 func (n *Node) refresh(ctx context.Context) bool {
 	n.mu.Lock()
-	read := n.readStatus
+	read, profiles := n.readStatus, n.readProfiles
 	if read == nil {
 		n.mu.Unlock()
 		return false
@@ -599,9 +599,6 @@ func (n *Node) refresh(ctx context.Context) bool {
 		log.Printf("reading node status: %v", err)
 		return false
 	}
-	n.mu.Lock()
-	profiles := n.readProfiles
-	n.mu.Unlock()
 	var accounts []Account
 	haveAccounts := false
 	if profiles != nil {

@@ -62,7 +62,7 @@ func (b *nodeBackend) installProxy(p *proxy.Server) {
 	b.proxy = p
 	b.h.proxyPort = p.Port()
 	b.h.mu.Unlock()
-	b.prepareStatusLocked(b.node.Status())
+	b.PrepareStatus()
 }
 
 // prepareStatusLocked selects one monotonic snapshot, atomically applies its
@@ -101,7 +101,7 @@ func parseRoutes(cidrs []string) []netip.Prefix {
 // PrepareStatus is called only by the host's ordered publication path. Command
 // replies must apply the same snapshot they report, just like callbacks do.
 func (b *nodeBackend) PrepareStatus() *nm.Event {
-	return b.prepareStatusLocked(b.node.Status())
+	return b.prepareStatusLocked(node.Status{}) // No callback hint: sample the node once.
 }
 
 func statusEvent(st node.Status) *nm.Event {
@@ -371,13 +371,10 @@ func (h *host) publishStatusLocked(prepare func() *nm.Event, unsolicited bool) {
 	if unsolicited && !ready {
 		return
 	}
-	if !ok {
-		ev = nm.StatusEvent()
-		ev.State = "NoState"
-	} else if ev == nil && be != nil {
+	if ok && ev == nil && be != nil {
 		ev = be.PrepareStatus()
 	}
-	if ev == nil {
+	if !ok || ev == nil {
 		ev = nm.StatusEvent()
 		ev.State = "NoState"
 	}

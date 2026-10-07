@@ -19,7 +19,7 @@ function pacTarget(value) {
 
 function makeEnv(options) {
   const opts = options || {};
-  const log = { set: [], clear: [], sent: [], sentFull: [], timers: [], connects: 0, localSet: [], sessionSet: [], lastPac: "", alarms: [], icons: [] };
+  const log = { set: [], clear: [], sent: [], sentFull: [], timers: [], connects: 0, localSet: [], sessionSet: [], lastPac: "", alarms: [], icons: [], onRequest: null };
   const mkEvent = () => {
     const fns = [];
     return { addListener: (f) => fns.push(f), _fire: (...a) => fns.forEach((f) => f(...a)) };
@@ -29,8 +29,8 @@ function makeEnv(options) {
   const popupMessages = [];
   const chrome = {
     runtime: {
-      id: "tailtab-test",
-      getURL: (p) => "chrome-extension://tailtab-test/" + p,
+      id: opts.firefox ? "tailtab@stocist.dev" : "tailtab-test",
+      getURL: (p) => (opts.firefox ? "moz-extension://" : "chrome-extension://") + "tailtab-test/" + p,
       lastError: null,
       connectNative() {
         log.connects++;
@@ -75,6 +75,7 @@ function makeEnv(options) {
             const value = await opts.localGet(key);
             if (value !== undefined) return value;
           }
+          if (key === "rules" && opts.rulesPromise) return opts.rulesPromise;
           return Object.assign({ profileID: "0f8fad5b-d9cb-469f-a165-70867728950e" }, opts.local || {});
         },
         set: async (v) => { log.localSet.push(v); },
@@ -96,30 +97,42 @@ function makeEnv(options) {
     },
   };
 
+  if (opts.firefox) {
+    chrome.proxy = { onRequest: { addListener: (fn) => { log.onRequest = fn; } } };
+    delete chrome.webRequest;
+    delete chrome.runtime.connect;
+  }
   let ctx;
   const sandbox = {
-    chrome: chrome,
+    [opts.firefox ? "browser" : "chrome"]: chrome,
     console: { log() {}, warn() {}, error() {} },
     crypto: crypto,
     URL: URL,
     setTimeout: (fn, ms) => { log.timers.push({ fn: fn, ms: ms }); return log.timers.length; },
     clearTimeout: () => {},
-    importScripts: (f) => vm.runInContext(read(f), ctx, { filename: f }),
+    importScripts: opts.firefox ? undefined : (f) => vm.runInContext(read(f), ctx, { filename: f }),
   };
   sandbox.self = sandbox;
   sandbox.globalThis = sandbox;
   ctx = vm.createContext(sandbox);
+  if (opts.firefox) vm.runInContext(read("rules.js"), ctx, { filename: "rules.js" });
   vm.runInContext(read("background.js"), ctx, { filename: "background.js" });
 
   return {
     ctx: ctx,
     log: log,
     popupMessages: popupMessages,
+    ...(opts.firefox ? {
+      resolve(url) {
+        if (!log.onRequest) throw new Error("no proxy.onRequest listener was registered");
+        return log.onRequest({ url: url });
+      },
+    } : {}),
     // sender defaults to the popup page; pass null or another sender for a stranger.
     openPopup(sender) {
       const port = {
         name: "popup",
-        sender: sender === undefined ? { id: "tailtab-test", url: "chrome-extension://tailtab-test/popup.html" } : sender,
+        sender: sender === undefined ? { id: chrome.runtime.id, url: chrome.runtime.getURL("popup.html") } : sender,
         onMessage: mkEvent(),
         onDisconnect: mkEvent(),
         postMessage: (m) => popupMessages.push(m),
@@ -171,102 +184,7 @@ function makeEnv(options) {
 }
 
 function makeFirefoxEnv(options) {
-  const opts = options || {};
-  const log = { onRequest: null, sent: [], sentFull: [], timers: [], sessionSet: [], localSet: [], icons: [] };
-  const popupMessages = [];
-  const mkEvent = () => {
-    const fns = [];
-    return { addListener: (f) => fns.push(f), _fire: (...a) => fns.forEach((f) => f(...a)) };
-  };
-  let nativePort = null;
-  const browserApi = {
-    runtime: {
-      id: "tailtab@stocist.dev",
-      getURL: (p) => "moz-extension://tailtab-test/" + p,
-      lastError: null,
-      connectNative() {
-        nativePort = {
-          onMessage: mkEvent(),
-          onDisconnect: mkEvent(),
-          postMessage: (m) => { log.sent.push(m.cmd); log.sentFull.push(m); },
-          disconnect() {},
-        };
-        return nativePort;
-      },
-      onConnect: mkEvent(),
-      onStartup: mkEvent(),
-      onInstalled: mkEvent(),
-    },
-    proxy: { onRequest: { addListener: (fn) => { log.onRequest = fn; } } },
-    storage: {
-      local: {
-        get: async (key) => {
-          if (opts.localGet) {
-            const value = await opts.localGet(key);
-            if (value !== undefined) return value;
-          }
-          if (key === "rules" && opts.rulesPromise) return opts.rulesPromise;
-          return Object.assign({ profileID: "0f8fad5b-d9cb-469f-a165-70867728950e" }, opts.local || {});
-        },
-        set: async (v) => { log.localSet.push(v); },
-      },
-      session: { get: async () => (opts.session || {}), set: async (v) => { log.sessionSet.push(v); } },
-    },
-    tabs: { create() {} },
-    action: { setIcon: (d) => { log.icons.push(d.path && d.path[16]); } },
-    alarms: { create() {}, onAlarm: mkEvent() },
-  };
-  const sandbox = {
-    browser: browserApi,
-    console: { log() {}, warn() {}, error() {} },
-    crypto: crypto,
-    URL: URL,
-    setTimeout: (fn, ms) => { log.timers.push({ fn: fn, ms: ms }); return log.timers.length; },
-    clearTimeout: () => {},
-  };
-  sandbox.self = sandbox;
-  sandbox.globalThis = sandbox;
-  const ctx = vm.createContext(sandbox);
-  vm.runInContext(read("rules.js"), ctx, { filename: "rules.js" });
-  vm.runInContext(read("background.js"), ctx, { filename: "background.js" });
-
-  return {
-    ctx: ctx,
-    log: log,
-    status(fields) {
-      nativePort.onMessage._fire(Object.assign(
-        { event: "status", state: "", proxyPort: 0, tailnet: "" },
-        fields
-      ));
-    },
-    disconnect() { nativePort.onDisconnect._fire(); },
-    popupMessages: popupMessages,
-    openPopup() {
-      const port = {
-        name: "popup",
-        sender: { id: browserApi.runtime.id, url: browserApi.runtime.getURL("popup.html") },
-        onMessage: mkEvent(),
-        onDisconnect: mkEvent(),
-        postMessage: (m) => popupMessages.push(m),
-      };
-      browserApi.runtime.onConnect._fire(port);
-      return port;
-    },
-    popup(cmd) {
-      const port = this.openPopup();
-      port.onMessage._fire(typeof cmd === "string" ? { cmd: cmd } : cmd);
-    },
-    runNextTimer() {
-      const t = log.timers.shift();
-      if (!t) throw new Error("no timer was scheduled");
-      t.fn();
-    },
-    fireAlarm(name) { browserApi.alarms.onAlarm._fire({ name: name }); },
-    resolve(url) {
-      if (!log.onRequest) throw new Error("no proxy.onRequest listener was registered");
-      return log.onRequest({ url: url });
-    },
-  };
+  return makeEnv(Object.assign({}, options, { firefox: true }));
 }
 
 const RUNNING = {
@@ -2382,6 +2300,35 @@ test("Chromium recognizes the actual policy-locked levelOfControl value", async 
   await flush();
   eq(env.log.set, [], "no write is attempted against policy");
   if (!vm.runInContext("proxyProblem", env.ctx).includes("locked by policy")) throw new Error("policy ownership was not reported");
+});
+
+test("routing persistence coalesces repeats but retries a superseded or failed write", async () => {
+  for (const make of [makeEnv, makeFirefoxEnv]) {
+    const env = make(); await flush();
+    const api = env.ctx.browser || env.ctx.chrome;
+    const writes = [];
+    api.storage.local.set = (value) => new Promise((resolve, reject) => writes.push({ value, resolve, reject }));
+    env.status(RUNNING_AUTH);
+    for (let i = 0; i < 100; i++) env.status(Object.assign({}, RUNNING_AUTH, { warnings: ["health update " + i] }));
+    eq(writes.length, 1, "identical routing facts share the in-flight write");
+    writes[0].resolve(); await flush();
+    for (let i = 0; i < 100; i++) env.status(RUNNING_AUTH);
+    eq(writes.length, 1, "successfully saved rules are not rewritten on every status/heartbeat");
+    env.status(EXIT_RUNNING); // A -> pending B
+    env.status(RUNNING_AUTH); // B -> A, while B can still commit
+    eq(writes.length, 3, "returning to A must supersede the in-flight B write");
+    eq(writes[2].value.rules.exitNode, "", "the final write restores split mode");
+    writes[1].resolve(); // B committed, but its completion is no longer authoritative.
+    writes[2].reject(new Error("write failed"));
+    await flush();
+    if (!vm.runInContext("persistenceProblem", env.ctx)) throw new Error("failed current write was not reported");
+    env.status(RUNNING_AUTH);
+    eq(writes.length, 4, "failure retries A even though it was saved before B");
+    writes[3].resolve(); await flush();
+    eq(vm.runInContext("persistenceProblem", env.ctx), "", "successful retry clears the persistence warning");
+    env.status(RUNNING_AUTH);
+    eq(writes.length, 4, "recovered rules are coalesced again");
+  }
 });
 
 test("the heartbeat refreshes a live host so transient profile-read failures can recover", async () => {
