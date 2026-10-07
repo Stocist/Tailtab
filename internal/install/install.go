@@ -58,7 +58,8 @@ type Target struct {
 	Browser string
 	Dir     string
 	File    string
-	// Create permits creating Dir for explicitly supported browsers.
+	// Create permits creating even an absent browser root. Optional Unix
+	// browsers require an existing root, but may need a new native-host leaf.
 	Create bool
 	// Registry is the Windows HKCU key pointing to the manifest.
 	Registry string
@@ -213,13 +214,23 @@ func Install(opts Options) ([]string, error) {
 		if t.Probe != "" && !registryKeyExists(t.Probe) {
 			continue
 		}
-		if _, err := os.Stat(t.Dir); err != nil {
-			if !t.Create && t.Registry == "" {
+		if !t.Create && t.Registry == "" {
+			// Probe the browser root, not a leaf that only a prior native-host
+			// installer may have created. Do not create absent browser roots.
+			root := filepath.Dir(t.Dir)
+			info, err := os.Stat(root)
+			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			if err := os.MkdirAll(t.Dir, 0o755); err != nil {
-				return written, fmt.Errorf("creating %s: %w", t.Dir, err)
+			if err != nil {
+				return written, fmt.Errorf("checking %s: %w", root, err)
 			}
+			if !info.IsDir() {
+				return written, fmt.Errorf("browser root %s is not a directory", root)
+			}
+		}
+		if err := os.MkdirAll(t.Dir, 0o755); err != nil {
+			return written, fmt.Errorf("creating %s: %w", t.Dir, err)
 		}
 		p := t.Path()
 		if !wroteFile[p] {

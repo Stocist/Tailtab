@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -146,7 +147,10 @@ type Node struct {
 	dir      string
 	// controlURL is pinned per browser profile to prevent account repointing.
 	controlURL string
-	notes      []string
+	// Account metadata is transient; observing any account locks this pin for
+	// the lifetime of the node even if a later refresh clears the display list.
+	controlPinned bool
+	notes         []string
 	// exitRestored records successful restoration for the current activation.
 	exitRestored map[string]bool
 	// Confirmed per-account intent, including an explicit empty selection.
@@ -235,7 +239,15 @@ func hasAccounts(dir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return strings.Contains(string(b), `"_profiles"`), nil
+	var state map[string]json.RawMessage
+	if err := json.Unmarshal(b, &state); err != nil {
+		return false, fmt.Errorf("decoding account state: %w", err)
+	}
+	if state == nil {
+		return false, errors.New("account state is not an object")
+	}
+	_, present := state["_profiles"]
+	return present, nil
 }
 
 // pinControlURL prevents existing accounts from moving between coordination
@@ -947,6 +959,7 @@ func (n *Node) update(f func(*Status)) bool {
 	before := n.st
 	f(&n.st)
 	n.keepExitIntent(&n.st)
+	n.controlPinned = n.controlPinned || len(before.Accounts) > 0 || len(n.st.Accounts) > 0
 	changed := !n.st.equal(before)
 	if changed {
 		n.revision++
@@ -1146,15 +1159,22 @@ func (n *Node) AddAccount(controlURL string) error {
 	add := n.newProfile
 	edit := n.editPrefs
 	pinned := n.controlURL
-	accounts := len(n.st.Accounts)
+	locked := n.controlPinned || len(n.st.Accounts) > 0 || n.watchFailure != "" || n.accountChanging
 	dir := n.dir
 	n.mu.Unlock()
 	if add == nil {
 		return errors.New("node is not started")
 	}
-	// Existing accounts pin the browser profile to one coordination server.
+	// A cleared display list does not establish an empty account store.
 	if controlURL != "" && controlURL != pinned {
-		if accounts > 0 {
+		if !locked {
+			var err error
+			locked, err = hasAccounts(dir)
+			if err != nil {
+				return fmt.Errorf("checking accounts before changing the coordination server: %w", err)
+			}
+		}
+		if locked {
 			shown := pinned
 			if shown == "" {
 				shown = "Tailscale's coordination server"

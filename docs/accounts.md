@@ -28,7 +28,7 @@ Tailtab talks to Tailscale's coordination server by default. A self-hosted one s
 The server is chosen **per browser profile, at the first login**, and pinned from then on in the node's state directory. The reason is a `tsnet` property: it rewrites the active account's preferences, coordination server included, on every start, so Tailtab has to pass the same server every time or an account would be silently repointed. Consequences:
 
 - The setting applies to a browser profile that has not logged in yet. Change it before the first login, or in a fresh browser profile.
-- Every account in one browser profile uses that profile's server. *Add account…* against a different server is refused with a message saying so; use another browser profile for it.
+- Every account in one browser profile uses that profile's server. *Add account…* against a different server is refused with a message saying so; use another browser profile for it. A temporarily empty account list after monitoring loss does not unlock the pin: the host checks persisted state and remembers accounts already observed. Unreadable or malformed state is not treated as an empty store.
 - If the setting differs from what the profile is pinned to, the popup says so in its warnings rather than applying it.
 - The popup shows a **Control server** line whenever the active account is not on Tailscale's.
 

@@ -88,6 +88,14 @@ Chromium now observes proxy ownership changes instead of waiting for host state 
 
 The documentation and pinned-source contracts used are recorded in [tailscale-integration.md](tailscale-integration.md). This hardening does not claim that all DNS/WebRTC traffic is covered, that a configured malicious coordination server is safe, or that mocked traffic checks replace real-browser acceptance tests.
 
+## Follow-up to the read-only review of `588294a`
+
+All three findings were reproduced with failing permanent regressions before fixing them:
+
+- Lost display metadata no longer authorizes a coordination-server change: persisted account state is parsed, invalid/unreadable state refuses repinning, and observing accounts latches the pin for the node lifetime.
+- On macOS/Linux, optional Chrome-family registration probes the profile root, not the `NativeMessagingHosts` leaf. Existing profiles without prior native hosts now receive manifests; absent browsers are still skipped, invalid paths report errors, and XDG configuration roots are covered.
+- IPv4-mapped literals are unmapped before the real Tailscale planner sees them. The original guard still rejects local/private/zoned inputs, ports are preserved, and both TCP/UDP plus ordinary IPv6 paths are tested without making network connections.
+
 ## Remaining release gates
 
 - Connection fallback outside Tailscale and bare public-suffix routing are blocked. Unknown-name resolution can still consult system DNS, and the configured coordination server remains a trust boundary; see [security.md](security.md#known-gaps).

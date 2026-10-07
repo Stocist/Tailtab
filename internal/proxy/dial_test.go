@@ -13,6 +13,55 @@ import (
 	"tailscale.com/net/tsdial"
 )
 
+func TestMappedLiteralsUseTheSameVerifiedIPv4Route(t *testing.T) {
+	for _, network := range []string{"tcp", "udp"} {
+		for _, tc := range []struct{ addr, want string }{
+			{"100.64.0.1:443", "100.64.0.1:443"},
+			{"[::ffff:6440:1]:443", "100.64.0.1:443"},
+			{"[::ffff:100.64.0.1]:443", "100.64.0.1:443"},
+			{"[0:0:0:0:0:ffff:6440:1]:8443", "100.64.0.1:8443"},
+			{"[::ffff:a2a:701]:8080", "10.42.7.1:8080"},
+			{"[fd7a:115c:a1e0::1]:443", "[fd7a:115c:a1e0::1]:443"},
+		} {
+			t.Run(network+"/"+tc.addr, func(t *testing.T) {
+				d := &tsdial.Dialer{}
+				routes := []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")}
+				d.SetRoutes(routes, nil)
+				s := &Server{routes: routes}
+				calls := 0
+				stack := func(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
+					calls++
+					if dst.String() != tc.want || dst.Addr().Is4In6() {
+						t.Errorf("stack received %s, want unmapped %s", dst, tc.want)
+					}
+					return nil, net.ErrClosed
+				}
+				d.NetstackDialTCP, d.NetstackDialUDP = stack, stack
+				_, err := dialThroughNetstack(context.Background(), d, network, tc.addr, s.allow)
+				if calls != 1 || !errors.Is(err, net.ErrClosed) {
+					t.Fatalf("approved literal did not reach the stack: calls=%d err=%v", calls, err)
+				}
+			})
+		}
+	}
+}
+
+func TestMappedLiteralNormalizationDoesNotBypassTheOriginalGuard(t *testing.T) {
+	s := &Server{exitActive: true}
+	for _, addr := range []string{"[::ffff:7f00:1]:80", "[::ffff:a9fe:a9fe]:80", "[::ffff:c0a8:101]:80", "[::ffff:6440:1%en0]:80"} {
+		_, err := verifiedDial(context.Background(), "tcp", addr, func(context.Context, string, string) (netip.AddrPort, bool, error) {
+			t.Error("forbidden literal reached route planning")
+			return netip.AddrPort{}, false, nil
+		}, s.allow, func(context.Context, string, netip.AddrPort) (net.Conn, error) {
+			t.Error("forbidden literal reached dialing")
+			return nil, nil
+		})
+		if !errors.Is(err, ErrNotTailnet) {
+			t.Errorf("%s: error = %v", addr, err)
+		}
+	}
+}
+
 func TestRealTailscalePlannerCannotFallBackToSystemAfterRouteLoss(t *testing.T) {
 	var routePresent atomic.Bool
 	routePresent.Store(true)

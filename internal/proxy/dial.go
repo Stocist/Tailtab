@@ -42,6 +42,14 @@ func verifiedDial(ctx context.Context, network, addr string, plan routePlan, all
 	if err := allow(hostOnly(addr)); err != nil {
 		return nil, err
 	}
+	// Keep the original-host guard (especially its zone/local-address checks),
+	// then normalize mapped literals so the planner sees the IPv4 route table.
+	// Names are untouched, and the verified result is still checked below.
+	if host, port, err := net.SplitHostPort(addr); err == nil {
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Is4In6() {
+			addr = net.JoinHostPort(ip.Unmap().String(), port)
+		}
+	}
 	attempt := func(ctx context.Context, family string) (net.Conn, error) {
 		ipp, via, err := plan(ctx, family, addr)
 		if err != nil {
