@@ -255,6 +255,30 @@ async function clearProxy() {
   pushToPopups();
 }
 
+// A policy/extension can take proxy ownership without a host status change.
+// Report loss immediately; retry only once ownership becomes available again.
+if (!USE_ON_REQUEST && api.proxy.settings.onChange) {
+  api.proxy.settings.onChange.addListener((change) => {
+    if (!change || change.incognitoSpecific) return;
+    const control = change.levelOfControl;
+    if (control === "controlled_by_this_extension") return;
+    if (control === "not_controllable" || control === "controlled_by_other_extensions") {
+      proxyRevision++; // A delayed successful write cannot hide lost ownership.
+      if (routing.enabled && status.state === "Running") {
+        proxyProblem = control === "not_controllable"
+          ? "Proxy settings are locked by policy, so tailtab cannot route tailnet traffic."
+          : "Another extension controls the proxy settings, so tailtab cannot route tailnet traffic.";
+        pushToPopups();
+      }
+      return;
+    }
+    if (control === "controllable_by_this_extension" && routing.enabled) {
+      if (status.state === "Running") applyProxy();
+      else if (routingReady) parkProxy();
+    }
+  });
+}
+
 // When the host disappears unexpectedly, keep the rules but point them at an
 // unreachable address. Tailnet names then cannot leak to public DNS, and exit
 // mode remains a kill switch until the host returns.
@@ -667,6 +691,7 @@ if (api.alarms) {
   api.alarms.onAlarm.addListener((alarm) => {
     if (!alarm || alarm.name !== HEARTBEAT_ALARM) return;
     if (!nativePort) connect();
+    else if (initSent) send("status"); // Recover transient profile/LocalAPI failures without another bus event.
     if (!profileID) initializeProfile();
     if (routingStorageFailed && !routingReload) {
       routingReload = dropStaleProxy().then(() => {

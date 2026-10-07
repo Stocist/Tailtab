@@ -21,6 +21,7 @@ type nodeRuntime interface {
 	Start(profileID, browser, controlURL string) error
 	TSNet() *tsnet.Server
 	Status() node.Status
+	RefreshStatus()
 	SetWantRunning(bool) error
 	SetExitNode(string) error
 	Logout() error
@@ -73,7 +74,7 @@ func (b *nodeBackend) prepareStatusLocked(st node.Status) *nm.Event {
 	if st.Revision < b.appliedStatus.Revision {
 		st = b.appliedStatus
 	}
-	b.proxy.SetRouting(st.Tailnet, st.ExitNodeActive, parseRoutes(st.SubnetRoutes))
+	b.proxy.SetRouting(st.Tailnet, st.ExitNodeActive, parseRoutes(st.SubnetRoutes), st.State == "Running")
 	b.appliedStatus = st
 	return statusEvent(st)
 }
@@ -136,6 +137,8 @@ func statusEvent(st node.Status) *nm.Event {
 	return ev
 }
 
+func (b *nodeBackend) RefreshStatus() { b.node.RefreshStatus() }
+
 func (b *nodeBackend) SetWantRunning(up bool) error  { return b.node.SetWantRunning(up) }
 func (b *nodeBackend) SetExitNode(id string) error   { return b.node.SetExitNode(id) }
 func (b *nodeBackend) Logout() error                 { return b.node.Logout() }
@@ -156,6 +159,7 @@ type backend interface {
 	Init(profileID, browser, controlURL string) error
 	// PrepareStatus runs under host.publishMu, before the matching frame write.
 	PrepareStatus() *nm.Event
+	RefreshStatus()
 	SetWantRunning(up bool) error
 	SetExitNode(id string) error
 	Logout() error
@@ -241,6 +245,13 @@ func (h *host) handle(req *nm.Request) error {
 	case nm.CmdInit:
 		return h.handleInit(req)
 	case nm.CmdStatus:
+		h.mu.Lock()
+		be, ready := h.be, h.initOK
+		h.mu.Unlock()
+		// LocalAPI reads can emit callbacks; never hold publishMu here.
+		if ready && be != nil {
+			be.RefreshStatus()
+		}
 		h.sendStatus()
 		return nil
 	case nm.CmdUp:

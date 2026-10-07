@@ -27,6 +27,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Stocist/tailtab/internal/routing"
+
 	"tailscale.com/net/proxymux"
 	"tailscale.com/net/socks5"
 	"tailscale.com/tsnet"
@@ -239,16 +241,8 @@ func usableRoute(r netip.Prefix) bool {
 
 var numericHost = regexp.MustCompile(`^([0-9]+|0x[0-9a-f]+)$`)
 
-var magicDNSSuffixRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
-
 // Coordination servers provide this suffix, which widens split-tunnel routing.
-// Require a full lowercase DNS name and reject public parents such as ts.net.
-func validMagicDNSSuffix(s string) bool {
-	if s == "" || len(s) > 253 || s == "ts.net" {
-		return false
-	}
-	return magicDNSSuffixRE.MatchString(s)
-}
+func validMagicDNSSuffix(s string) bool { return routing.ValidSuffix(s) }
 
 func hostOnly(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
@@ -267,8 +261,9 @@ func (s *Server) guard(dial DialFunc) DialFunc {
 	}
 }
 
-// UserDial fails before login instead of blocking in Server.Dial. Hostnames stay
-// unresolved until UserDial so MagicDNS remains authoritative.
+// Resolve with Tailscale's documented UserDialPlan, validate the resolved IP,
+// then dial only the userspace netstack. UserDial itself can fall back to the OS
+// if a route disappears between planning and dialing; this proxy must not.
 func dialTailnet(ts *tsnet.Server, allow func(string) error) DialFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		// Recheck policy at the function that reaches the network.
@@ -283,7 +278,7 @@ func dialTailnet(ts *tsnet.Server, allow func(string) error) DialFunc {
 		if !ok {
 			return nil, errors.New("tailtab: the node has no dialer yet")
 		}
-		return d.UserDial(ctx, network, addr)
+		return dialThroughNetstack(ctx, d, network, addr, allow)
 	}
 }
 
@@ -301,20 +296,22 @@ type Server struct {
 	badSuffix string
 	// Widen only for a selected, online exit node; all other states fail closed.
 	exitActive bool
+	paused     bool // No new dials while identity/monitoring/node state is unconfirmed.
 	routes     []netip.Prefix
 }
 
 // SetRouting publishes a complete guard snapshot atomically. Native status
 // publication uses this rather than exposing intermediate setter combinations
 // to serving goroutines. The caller retains ownership of routes.
-func (s *Server) SetRouting(suffix string, exitActive bool, routes []netip.Prefix) {
+func (s *Server) SetRouting(suffix string, exitActive bool, routes []netip.Prefix, ready bool) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.setMagicDNSSuffixLocked(suffix)
-	s.exitActive = exitActive
+	s.exitActive = exitActive && ready
+	s.paused = !ready
 	s.routes = slices.Clone(routes)
 }
 
@@ -360,8 +357,11 @@ func (s *Server) ExitActive() bool {
 
 func (s *Server) allow(host string) error {
 	s.mu.Lock()
-	suffix, exitActive, routes := s.suffix, s.exitActive, s.routes
+	suffix, exitActive, routes, paused := s.suffix, s.exitActive, s.routes, s.paused
 	s.mu.Unlock()
+	if paused {
+		return errors.New("tailtab: node routing is not ready")
+	}
 	// Setters replace a cloned slice; this snapshot remains immutable after
 	// unlocking and cannot mix routes from one revision with another's mode.
 	if exitActive {
@@ -409,7 +409,7 @@ func (s *Server) MagicDNSSuffix() string {
 // browser at a stable port once; connections simply fail until the node is
 // running.
 func Start(ts *tsnet.Server, token string) (*Server, error) {
-	s := &Server{token: token}
+	s := &Server{token: token, paused: true}
 	if err := s.serve(dialTailnet(ts, s.allow)); err != nil {
 		return nil, err
 	}

@@ -49,6 +49,7 @@ function makeEnv(options) {
     },
     proxy: {
       settings: {
+        onChange: mkEvent(),
         get: (_details, cb) => cb({ levelOfControl: log.levelOfControl || opts.levelOfControl || "controllable_by_this_extension" }),
         set: (details, cb) => {
           log.set.push(pacTarget(details.value));
@@ -2381,6 +2382,47 @@ test("Chromium recognizes the actual policy-locked levelOfControl value", async 
   await flush();
   eq(env.log.set, [], "no write is attempted against policy");
   if (!vm.runInContext("proxyProblem", env.ctx).includes("locked by policy")) throw new Error("policy ownership was not reported");
+});
+
+test("the heartbeat refreshes a live host so transient profile-read failures can recover", async () => {
+  for (const make of [makeEnv, makeFirefoxEnv]) {
+    const env = make(); await flush();
+    env.status({ state: "Starting", proxyPort: 1111 });
+    const before = env.log.sentFull.length;
+    env.fireAlarm("tailtab-heartbeat");
+    eq(env.log.sentFull[before], { cmd: "status" }, "a live host gets a bounded status refresh");
+  }
+});
+
+test("Chromium detects proxy ownership loss and recovers without a host status change", async () => {
+  const env = makeEnv();
+  await flush();
+  env.status(EXIT_RUNNING);
+  await flush();
+  const settings = env.ctx.chrome.proxy.settings;
+  env.setLevelOfControl("controlled_by_other_extensions");
+  settings.onChange._fire({ levelOfControl: "controlled_by_other_extensions" });
+  if (!vm.runInContext("proxyProblem", env.ctx).includes("Another extension")) throw new Error("ownership loss was not reported");
+  eq(env.log.icons[env.log.icons.length - 1], "icons/blocked/icon16.png", "the icon no longer claims routing");
+  env.setLevelOfControl("controllable_by_this_extension");
+  settings.onChange._fire({ levelOfControl: "controllable_by_this_extension" });
+  await flush();
+  eq(vm.runInContext("proxyProblem", env.ctx), "", "routing recovers when control becomes available");
+  env.popup("down"); env.status({ state: "Stopped" }); await flush();
+  const before = env.log.set.length;
+  settings.onChange._fire({ levelOfControl: "controllable_by_this_extension" });
+  await flush();
+  eq(env.log.set.length, before, "ownership changes do not undo a user disconnect");
+});
+
+test("a delayed proxy write cannot hide policy taking ownership", async () => {
+  const env = makeEnv(); await flush();
+  let finish;
+  env.ctx.chrome.proxy.settings.set = (_details, cb) => { finish = cb; };
+  env.status(EXIT_RUNNING); await flush();
+  env.ctx.chrome.proxy.settings.onChange._fire({ levelOfControl: "not_controllable" });
+  finish(); await flush();
+  if (!vm.runInContext("proxyProblem", env.ctx).includes("locked by policy")) throw new Error("the old callback hid the policy lock");
 });
 
 (async () => {

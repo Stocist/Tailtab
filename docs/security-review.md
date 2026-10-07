@@ -74,9 +74,23 @@ Review of `9b5fd99` found two host-state regressions upstream of the now-ordered
 
 Permanent tests reproduce both original schedules and cover failed newer reads, notification delivery delayed before its refresh, selection from None or another exit, edit/persistence/reconciliation failures, the selected-node ID check, and a concurrent clear. The original temporary review assertions also pass unchanged. These are controlled state/concurrency reproductions; no actual traffic leakage was demonstrated by the review.
 
+## Recovery/network-boundary hardening loop
+
+The three outstanding failure-path reproductions now pass unchanged:
+
+- Metadata sampled while an account switch is in flight cannot establish post-switch identity. Completion clears the active identity and requires a fresh successful profile read. Both successful and failed switch paths are tested; the heartbeat can retry a transient failure.
+- IPN EOF/errors close the old subscription, mark the node Disconnected/inactive, invalidate pending reads, and retry with bounded backoff. Fresh initial/state notifications are required to recover. New proxy dials are blocked while node state is unconfirmed. Cancellation and failed retry attempts are covered using the actual LocalAPI watcher parser and an in-memory transport.
+- State replacement now uses Tailscale's own `atomicfile.WriteFile`, as its file store does. The failed-write subprocess regression preserves the previous file and cleans temporary files. Existing empty selection files fail closed rather than becoming None.
+
+The loop also closes the previously documented connection-fallback gap: names are planned with `UserDialPlan`, resolved IPs are policy-checked, and the final dial is restricted to the userspace netstack. Route loss between planning and dialing cannot select the OS fallback. Tests include the real Tailscale planner with a trapped system dialer, DNS-to-private/loopback refusals, current-policy rechecks, IPv4/IPv6 fallback, and losing-connection cleanup. Public suffixes are rejected in control-plane suffixes before publication; legitimate custom domains remain supported.
+
+Chromium now observes proxy ownership changes instead of waiting for host state to change, and reports policy/extension conflicts without fighting them. Failed persistence remains a separate warning.
+
+The documentation and pinned-source contracts used are recorded in [tailscale-integration.md](tailscale-integration.md). This hardening does not claim that all DNS/WebRTC traffic is covered, that a configured malicious coordination server is safe, or that mocked traffic checks replace real-browser acceptance tests.
+
 ## Remaining release gates
 
-- The unresolved-name `UserDial` fallback and control-server suffix trust issues in [security.md](security.md#known-gaps) are not closed by this branch.
+- Connection fallback outside Tailscale and bare public-suffix routing are blocked. Unknown-name resolution can still consult system DNS, and the configured coordination server remains a trust boundary; see [security.md](security.md#known-gaps).
 - Test actual browser DNS/WebRTC behavior, private windows, exit-node loss/recovery, and proxy-extension conflicts on the supported OS/browser combinations. The stub browser suite and native-host smoke test do not substitute for that.
 - Test host/extension upgrades together. No compatibility handshake was added for older hosts.
 - The dependency scan found no reachable known vulnerabilities. It also reported four module-only `x/crypto` advisories in code this application does not import/call; dependency maintenance remains a separate task.

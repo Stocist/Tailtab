@@ -17,6 +17,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Stocist/tailtab/internal/routing"
+
+	"tailscale.com/atomicfile"
 	"tailscale.com/client/local"
 	"tailscale.com/health"
 	"tailscale.com/ipn"
@@ -135,6 +138,9 @@ type Node struct {
 	readProfiles  func(context.Context) (ipn.LoginProfile, []ipn.LoginProfile, error)
 	switchProfile func(context.Context, ipn.ProfileID) error
 	newProfile    func(context.Context) error
+	openWatch     func(context.Context) (*local.IPNBusWatcher, error)
+	watchRetry    time.Duration // zero uses the production one-second minimum
+	watchFailure  string
 	// Logout resets this hostname preference, so reapply it before login.
 	hostname string
 	dir      string
@@ -212,30 +218,50 @@ func writeStateFile(dir, name, value string) error {
 		}
 		return nil
 	}
-	return os.WriteFile(p, []byte(value+"\n"), 0o600)
+	// Use the same staged, synced replacement as Tailscale's own file store.
+	// A failed write must never truncate the previous selection/control pin.
+	return atomicfile.WriteFile(p, []byte(value+"\n"), 0o600)
 }
 
 // defaultPin explicitly pins Tailscale's server before the first login.
 const defaultPin = "default"
 
 // hasAccounts detects whether changing an existing control-server pin is safe.
-func hasAccounts(dir string) bool {
+func hasAccounts(dir string) (bool, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "tailscaled.state"))
-	if err != nil {
-		return false
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	return strings.Contains(string(b), `"_profiles"`)
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(string(b), `"_profiles"`), nil
 }
 
 // pinControlURL prevents existing accounts from moving between coordination
 // servers. A profile may change its pin only before its first login.
 func pinControlURL(dir, setting string) (effective, note string, err error) {
-	pinned := readStateFile(dir, controlURLFile)
+	data, readErr := os.ReadFile(filepath.Join(dir, controlURLFile))
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return "", "", fmt.Errorf("reading the coordination-server pin: %w", readErr)
+	}
+	pinned := strings.TrimSpace(string(data))
+	if readErr == nil && pinned == "" {
+		return "", "", errors.New("the coordination-server pin is empty; restore it before reconnecting")
+	}
 	want := setting
 	if want == "" {
 		want = defaultPin
 	}
-	if pinned != "" && pinned != want && hasAccounts(dir) {
+	accounts := false
+	if pinned != "" && pinned != want {
+		var err error
+		accounts, err = hasAccounts(dir)
+		if err != nil {
+			return "", "", fmt.Errorf("checking accounts before changing the coordination server: %w", err)
+		}
+	}
+	if pinned != "" && pinned != want && accounts {
 		shown := pinned
 		if shown == defaultPin {
 			shown = "Tailscale's coordination server"
@@ -361,6 +387,9 @@ func (n *Node) Start(profileID, browser, controlURL string) error {
 	n.readProfiles = lc.ProfileStatus
 	n.switchProfile = lc.SwitchProfile
 	n.newProfile = lc.SwitchToEmptyProfile
+	n.openWatch = func(ctx context.Context) (*local.IPNBusWatcher, error) {
+		return lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialStatus|ipn.NotifyInitialHealthState|ipn.NotifyInitialPrefs)
+	}
 	n.mu.Unlock()
 
 	// Enable subnet routes before the netmap arrives and surface failure to the UI.
@@ -375,7 +404,7 @@ func (n *Node) Start(profileID, browser, controlURL string) error {
 	// health and prefs prevent missing pre-watch state; prefs remain authoritative
 	// when a selected exit node leaves the netmap. NotifyRateLimit is omitted
 	// because Tailscale rejects it when combined with NotifyInitialStatus.
-	w, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialStatus|ipn.NotifyInitialHealthState|ipn.NotifyInitialPrefs)
+	w, err := n.openWatch(ctx)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("watching the IPN bus: %w", err)
@@ -405,23 +434,72 @@ func (n *Node) Status() Status {
 }
 
 func (n *Node) watch(ctx context.Context, w *local.IPNBusWatcher) {
-	defer w.Close()
+	defer func() {
+		if w != nil {
+			w.Close()
+		}
+	}()
+	minimum := n.watchRetry
+	if minimum <= 0 {
+		minimum = time.Second
+	}
+	delay := minimum
 	for {
-		notify, err := w.Next()
+		if w != nil {
+			notify, err := w.Next()
+			if err == nil {
+				delay = minimum
+				n.apply(ctx, notify)
+				continue
+			}
+			w.Close()
+			w = nil
+			if ctx.Err() != nil {
+				return
+			}
+			n.monitorLost(err)
+		}
+		if n.openWatch == nil {
+			return
+		} // Unconfigured nodes in unit tests.
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		var err error
+		w, err = n.openWatch(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			log.Printf("IPN bus ended: %v", err)
-			n.update(func(st *Status) { st.Error = "lost contact with the node: " + err.Error() })
-			return
+			n.monitorLost(err)
 		}
-		n.apply(ctx, notify)
+		delay = min(delay*2, 30*time.Second)
 	}
+}
+
+func (n *Node) monitorLost(err error) {
+	log.Printf("IPN bus ended: %v", err)
+	n.update(func(st *Status) {
+		n.routingGeneration++
+		n.refreshSequence++
+		n.watchFailure = "lost contact with the node: " + err.Error()
+		st.Accounts = nil // Revalidate identity on the fresh subscription.
+		st.ExitNodeActive = false
+	})
 }
 
 func (n *Node) apply(ctx context.Context, notify ipn.Notify) {
 	changed := n.update(func(st *Status) {
+		if n.watchFailure != "" && (notify.InitialStatus != nil || notify.State != nil) {
+			if st.Error == n.watchFailure {
+				st.Error = ""
+			}
+			n.watchFailure = ""
+		}
 		if notify.InitialStatus != nil || notify.State != nil || notify.SelfChange != nil || notify.Prefs != nil {
 			n.refreshSequence++
 		}
@@ -467,7 +545,7 @@ func (n *Node) apply(ctx context.Context, notify ipn.Notify) {
 
 	// These notifications can change routing fields without a state transition;
 	// refresh from the authoritative LocalAPI status.
-	if notify.State != nil || notify.SelfChange != nil || notify.Prefs != nil {
+	if notify.InitialStatus != nil || notify.State != nil || notify.SelfChange != nil || notify.Prefs != nil {
 		if n.refresh(ctx) {
 			changed = true
 		}
@@ -479,6 +557,18 @@ func (n *Node) apply(ctx context.Context, notify ipn.Notify) {
 		if err := n.requestLogin(ctx); err != nil {
 			log.Printf("requesting a login URL: %v", err)
 		}
+	}
+}
+
+// RefreshStatus retries transient LocalAPI/profile/state-file failures even if
+// no new IPN event arrives. The browser heartbeat calls this outside publication
+// locks; monitoring loss itself is recovered by the subscription retry loop.
+func (n *Node) RefreshStatus() {
+	n.mu.Lock()
+	failedWatch := n.watchFailure != ""
+	n.mu.Unlock()
+	if !failedWatch {
+		n.refresh(context.Background())
 	}
 }
 
@@ -528,7 +618,7 @@ func (n *Node) refresh(ctx context.Context) bool {
 		if generation != n.routingGeneration || sequence != n.refreshSequence {
 			return // Superseded by a command, a routing notification, or a newer read.
 		}
-		if haveAccounts {
+		if haveAccounts && !n.accountChanging {
 			current := activeAccountID(accounts)
 			if current != activeAccountID(st.Accounts) {
 				// Never carry another account's selection into this netmap.
@@ -601,9 +691,9 @@ func applyIPNStatus(st *Status, s *ipnstate.Status) {
 		st.State = s.BackendState
 	}
 	if t := s.CurrentTailnet; t != nil && t.MagicDNSSuffix != "" {
-		st.Tailnet = t.MagicDNSSuffix
+		st.Tailnet = routing.CleanSuffix(t.MagicDNSSuffix)
 	} else if s.MagicDNSSuffix != "" {
-		st.Tailnet = s.MagicDNSSuffix
+		st.Tailnet = routing.CleanSuffix(s.MagicDNSSuffix)
 	}
 	if s.AuthURL != "" && s.BackendState != ipn.Running.String() {
 		st.AuthURL = s.AuthURL
@@ -775,6 +865,12 @@ func healthWarnings(hs *health.State) (warnings []string, loginWarning string) {
 // early Running/prefs notification that arrives before refresh knows the account.
 func (n *Node) keepExitIntent(st *Status) {
 	account := activeAccountID(st.Accounts)
+	if n.watchFailure != "" {
+		st.State = "Disconnected"
+		st.ExitNodeActive = false
+		st.Error = n.watchFailure
+		return
+	}
 	if n.accountChanging || (st.State == ipn.Running.String() && n.readProfiles != nil && account == "") {
 		// Until the active account is known, its saved exit selection is unknown
 		// too. Starting keeps the extension's inherited kill switch parked.
@@ -791,7 +887,7 @@ func (n *Node) keepExitIntent(st *Status) {
 			} else {
 				data, err = os.ReadFile(filepath.Join(n.dir, name))
 			}
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
+			if (err != nil && !errors.Is(err, os.ErrNotExist)) || (err == nil && strings.TrimSpace(string(data)) == "") {
 				// An unreadable selection is not None. Retry on the next update
 				// without publishing Running or exposing the state path.
 				st.State = ipn.Starting.String()
@@ -1006,6 +1102,12 @@ func (n *Node) finishAccountChange() {
 	n.update(func(st *Status) {
 		n.routingGeneration++
 		n.accountChanging = false
+		// Metadata sampled while SwitchProfile was in flight may still belong
+		// to the previous account. Only a post-transition profile read may
+		// associate the new network status with a saved exit selection.
+		st.Accounts = nil
+		st.ExitNode = ""
+		st.ExitNodeActive = false
 	})
 	n.exitMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
