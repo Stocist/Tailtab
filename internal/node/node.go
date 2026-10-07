@@ -147,9 +147,13 @@ type Node struct {
 	exitSelections map[string]string
 	// Discard LocalAPI reads that crossed a selection/account transition.
 	routingGeneration uint64
-	accountChanging   bool
-	started           bool
-	st                Status
+	// Order overlapping LocalAPI reads within the same routing generation.
+	// A newer routing notification invalidates in-flight reads immediately,
+	// even if its callback delays starting the next refresh.
+	refreshSequence uint64
+	accountChanging bool
+	started         bool
+	st              Status
 }
 
 // New returns a Node that calls onChange whenever its status changes.
@@ -418,6 +422,9 @@ func (n *Node) watch(ctx context.Context, w *local.IPNBusWatcher) {
 
 func (n *Node) apply(ctx context.Context, notify ipn.Notify) {
 	changed := n.update(func(st *Status) {
+		if notify.InitialStatus != nil || notify.State != nil || notify.SelfChange != nil || notify.Prefs != nil {
+			n.refreshSequence++
+		}
 		if s := notify.InitialStatus; s != nil {
 			applyIPNStatus(st, s)
 			n.vetAuthURL(st)
@@ -482,15 +489,19 @@ func (n *Node) wantLogin() bool {
 	return n.st.State == ipn.NeedsLogin.String() && n.st.AuthURL == "" && !n.loginRequested
 }
 
-// refresh reports whether the status changed.
+// refresh reports whether an authoritative, still-current read changed status.
+// Latest-started wins: even a failed newer read must not revive an older result.
 func (n *Node) refresh(ctx context.Context) bool {
 	n.mu.Lock()
 	read := n.readStatus
-	generation := n.routingGeneration
-	n.mu.Unlock()
 	if read == nil {
+		n.mu.Unlock()
 		return false
 	}
+	generation := n.routingGeneration
+	n.refreshSequence++
+	sequence := n.refreshSequence
+	n.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	s, err := read(ctx)
@@ -514,8 +525,8 @@ func (n *Node) refresh(ctx context.Context) bool {
 	}
 	var restore, account string
 	changed := n.update(func(st *Status) {
-		if generation != n.routingGeneration {
-			return // This snapshot belongs to an earlier routing lifecycle.
+		if generation != n.routingGeneration || sequence != n.refreshSequence {
+			return // Superseded by a command, a routing notification, or a newer read.
 		}
 		if haveAccounts {
 			current := activeAccountID(accounts)
@@ -885,6 +896,19 @@ func (n *Node) SetWantRunning(up bool) error {
 //
 // Exit-node LAN access stays disabled; private destinations fail closed.
 func (n *Node) SetExitNode(id string) error {
+	if err := n.commitExitNode(id); err != nil {
+		return err
+	}
+	// IPN may confirm the new exit before EditPrefs returns, while the old
+	// intent is still authoritative. Reconcile after persistence so routing
+	// does not wait for an unrelated notification. commitExitNode has released
+	// exitMu: refresh can restore preferences and must not reenter that lock.
+	n.refresh(context.Background())
+	return nil
+}
+
+// commitExitNode releases exitMu before the caller starts reconciliation.
+func (n *Node) commitExitNode(id string) error {
 	n.exitMu.Lock()
 	defer n.exitMu.Unlock()
 	n.mu.Lock()

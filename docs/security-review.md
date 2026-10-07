@@ -65,6 +65,15 @@ The round also found two reporting defects introduced during hardening:
 
 Browser regressions exercise both split and exit mode, both browser families, recovery, simultaneous warnings, cancelled operations, and stale clear completions. Real-browser acceptance testing remains a release gate.
 
+## Follow-up: LocalAPI refresh ordering and early exit confirmation
+
+Review of `9b5fd99` found two host-state regressions upstream of the now-ordered publication path:
+
+- The post-switch refresh and the IPN watcher could read concurrently in the same account/selection generation. An older online result could finish after a newer offline result, restoring exit-active state and dropping a newly approved subnet. Each refresh now receives a sequence under the node mutex; only the current sequence and routing generation may commit. Routing-related notifications invalidate in-flight reads before delivering callbacks. A failed newer read does not authorize reuse of an older result.
+- A prefs notification and online confirmation could arrive before an explicit selection's backend edit returned. Committing the saved intent afterward left the selection inactive without another read. Successful selections now perform bounded post-commit reconciliation outside `exitMu`, so preference restoration cannot deadlock on that lock. Failures preserve the inactive selection; mismatched/offline confirmations cannot activate it, and a newer clear supersedes an older reconciliation.
+
+Permanent tests reproduce both original schedules and cover failed newer reads, notification delivery delayed before its refresh, selection from None or another exit, edit/persistence/reconciliation failures, the selected-node ID check, and a concurrent clear. The original temporary review assertions also pass unchanged. These are controlled state/concurrency reproductions; no actual traffic leakage was demonstrated by the review.
+
 ## Remaining release gates
 
 - The unresolved-name `UserDial` fallback and control-server suffix trust issues in [security.md](security.md#known-gaps) are not closed by this branch.
