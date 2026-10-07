@@ -32,9 +32,9 @@ func TestConcurrentStatusCallbacksKeepNewestGuardRevision(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
-	if b.appliedRevision != count || p.ExitActive() || p.MagicDNSSuffix() != "tail128.example.com" ||
+	if b.appliedStatus.Revision != count || p.ExitActive() || p.MagicDNSSuffix() != "tail128.example.com" ||
 		!slices.Equal(p.SubnetRoutes(), []netip.Prefix{netip.MustParsePrefix("10.128.0.0/16")}) {
-		t.Fatalf("concurrent callbacks left a stale/mixed guard: revision=%d, exitActive=%v, suffix=%q, routes=%v", b.appliedRevision, p.ExitActive(), p.MagicDNSSuffix(), p.SubnetRoutes())
+		t.Fatalf("concurrent callbacks left a stale/mixed guard: revision=%d, exitActive=%v, suffix=%q, routes=%v", b.appliedStatus.Revision, p.ExitActive(), p.MagicDNSSuffix(), p.SubnetRoutes())
 	}
 }
 

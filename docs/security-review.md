@@ -47,6 +47,24 @@ go run golang.org/x/vuln/cmd/govulncheck@latest -show verbose ./...
 
 The full extension suite passes on Node 22 as well as the local Node 26 runtime. The native host builds and passes the live macOS smoke test; Linux and Windows cross-compilation is checked separately, not represented as runtime/browser validation.
 
+## Round 4: ordered publication and warning semantics
+
+The callback revision fix did not originally cover command replies or outbound frame order. Two additional issues reproduced on both the original base and the branch:
+
+- An old command reply delayed after snapshot construction could be emitted after a newer callback frame. Replaying the frames through both browser harnesses changed a newly approved subnet from proxied to direct, although the host guard retained that subnet.
+- A command reply could sample a newer node snapshot before its callback applied the guard, reporting an inactive exit while the guard was still active.
+
+Both are addressed by a single host publication critical section spanning snapshot selection, guard application, event construction, and the full framed write. Callbacks, replies, and proxy initialization use the same snapshot preparation path. `PrepareStatus` applies the guard deliberately rather than treating status sampling as a pure read. Guard fields are published atomically to serving goroutines as well. Native wire fields and revision compatibility are unchanged.
+
+Permanent regressions cover delayed command preparation, slow and failed frame writes, delayed callback delivery, concurrent replies/callbacks, initialization, exit selection/loss, account changes, and newly approved subnets. A writer checks event/guard agreement at the actual JSON write, rather than just checking final state. These are deterministic state/framing checks, not captured real-world traffic-leak tests.
+
+The round also found two reporting defects introduced during hardening:
+
+- Persistence errors were still folded into the popup's routing-error field, falsely saying **Connected, not routing** despite a working proxy. They now have a separate payload field and warning/attention display without changing the live routing diagnosis.
+- Successful clears could retain an obsolete pending-apply or clear-denied warning. Successful clear/park completion now retires its current proxy-operation warning, while preserving independent profile/routing-read/persistence problems and respecting newer operation revisions.
+
+Browser regressions exercise both split and exit mode, both browser families, recovery, simultaneous warnings, cancelled operations, and stale clear completions. Real-browser acceptance testing remains a release gate.
+
 ## Remaining release gates
 
 - The unresolved-name `UserDial` fallback and control-server suffix trust issues in [security.md](security.md#known-gaps) are not closed by this branch.

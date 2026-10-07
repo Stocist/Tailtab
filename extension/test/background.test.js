@@ -2094,6 +2094,7 @@ test("a delayed Chromium apply cannot undo a confirmed disconnect", async () => 
   await flush();
   eq(env.log.clear, ["regular"], "the explicit disconnect takes effect");
   eq(env.log.set.length, before, "the old apply cannot reinstall a proxy after it");
+  eq(vm.runInContext("proxyProblem", env.ctx), "", "the successful clear retires the cancelled apply's progress warning");
 });
 
 test("Chromium serializes outstanding settings writes before installing the latest exit rules", async () => {
@@ -2211,7 +2212,7 @@ test("profile recovery does not clear independent routing or persistence warning
     env.fireAlarm("tailtab-heartbeat");
     await flush();
     eq(vm.runInContext("profileProblem", env.ctx), "", "the recovered profile warning is cleared");
-    eq(env.popupMessages[env.popupMessages.length - 1].proxyProblem, "Independent routing warning", "unrelated warnings survive profile recovery");
+    eq(env.popupMessages[env.popupMessages.length - 1][reason], "Independent routing warning", "unrelated warnings survive profile recovery");
   }
 });
 
@@ -2260,29 +2261,117 @@ test("seeded crash/recovery sequences retain routing intent and never persist cr
   }
 });
 
-test("storage write failures remain reported after proxy setup and recover without disclosing credentials", async () => {
+test("storage write failures warn about restart protection without falsely claiming live routing failed", async () => {
   for (const make of [makeEnv, makeFirefoxEnv]) {
-    const env = make();
-    await flush();
-    const api = env.ctx.browser || env.ctx.chrome;
-    api.storage.local.set = async () => { throw new Error("write failed"); };
-    api.storage.session.set = async () => { throw new Error("write failed"); };
-    env.status(RUNNING_AUTH);
-    await flush();
-    const problem = vm.runInContext("persistenceProblem", env.ctx);
-    if (!problem.includes("could not be saved") || problem.includes(TOKEN)) throw new Error("the storage failure was swallowed or disclosed a credential");
-    if (env.resolve) eq(env.resolve("http://wiki/")[0].password, TOKEN, "live routing survives an optional persistence failure");
-    else {
+    for (const state of [RUNNING_AUTH, EXIT_RUNNING]) {
+      const env = make();
+      await flush();
       env.openPopup();
-      if (!env.popupMessages[env.popupMessages.length - 1].proxyProblem.includes("could not be saved")) {
-        throw new Error("successful Chromium proxy setup hid the persistence warning");
+      const api = env.ctx.browser || env.ctx.chrome;
+      api.storage.local.set = async () => { throw new Error("write failed"); };
+      api.storage.session.set = async () => { throw new Error("write failed"); };
+      env.status(state);
+      await flush();
+      const problem = vm.runInContext("persistenceProblem", env.ctx);
+      if (!problem.includes("could not be saved") || problem.includes(TOKEN)) throw new Error("the storage failure was swallowed or disclosed a credential");
+      if (env.resolve) eq(env.resolve("http://wiki/")[0].password, TOKEN, "live routing survives the persistence failure");
+      else {
+        const find = vm.runInNewContext(env.log.lastPac + "\nFindProxyForURL", {});
+        eq(find("http://wiki/", "wiki"), "PROXY 127.0.0.1:64378", "the working PAC remains installed");
       }
+      const last = env.popupMessages[env.popupMessages.length - 1];
+      eq(last.proxyProblem, "", "a write failure is not a live-routing failure");
+      eq(last.persistenceProblem, problem, "the restart-protection warning is reported separately");
+      const ui = openPopupUI();
+      ui.push(last);
+      eq(ui.els.state.textContent, state.exitNode ? "Connected via server" : "Connected", "the routing status stays truthful");
+      eq(ui.els.warning.textContent, problem, "the persistence warning remains visible");
+      eq(ui.els.state.className, "pill warn", "restart protection still requires attention");
+      eq(env.log.icons[env.log.icons.length - 1], "icons/attention/icon16.png", "the icon warns without claiming browsing is blocked");
+      api.storage.local.set = async () => {};
+      env.status(state);
+      await flush();
+      eq(vm.runInContext("persistenceProblem", env.ctx), "", "a successful retry clears the persistence warning");
+      ui.push(env.popupMessages[env.popupMessages.length - 1]);
+      eq(ui.els.warning.hidden, true, "the warning disappears on recovery");
+      eq(env.log.icons[env.log.icons.length - 1], "icons/connected/icon16.png", "the recovered icon is connected");
     }
-    api.storage.local.set = async () => {};
-    env.status(RUNNING_AUTH);
-    await flush();
-    eq(vm.runInContext("persistenceProblem", env.ctx), "", "a successful retry clears the warning");
   }
+});
+
+test("persistence warnings do not hide actual proxy failures or offline exit blocking", () => {
+  const ui = openPopupUI();
+  const warning = "Restart protection could not be saved";
+  ui.push({ connected: true, status: RUNNING_AUTH, proxyProblem: "Proxy configuration rejected", persistenceProblem: warning });
+  eq(ui.els.state.textContent, "Connected, not routing", "real proxy failure is still reported");
+  eq(ui.els.warning.textContent, "Proxy configuration rejected\n" + warning, "both independent problems are visible");
+  ui.push({ connected: true, status: Object.assign({}, EXIT_RUNNING, { exitNodeActive: false }), persistenceProblem: warning });
+  eq(ui.els.state.textContent, "Connected, exit node offline — browsing blocked", "persistence warning does not replace the exit-node diagnosis");
+  eq(ui.els.state.className, "pill bad", "an offline exit still blocks");
+});
+
+test("a successful clear retires an earlier clear failure but preserves independent warnings", async () => {
+  const env = makeEnv();
+  await flush();
+  env.status(RUNNING_AUTH);
+  await flush();
+  const original = env.ctx.chrome.proxy.settings.clear;
+  env.ctx.chrome.proxy.settings.clear = (_details, cb) => {
+    env.ctx.chrome.runtime.lastError = { message: "clear denied" };
+    cb();
+    env.ctx.chrome.runtime.lastError = null;
+  };
+  env.popup("down");
+  env.status({ state: "Stopped" });
+  await flush();
+  if (!vm.runInContext("proxyProblem", env.ctx).includes("clear denied")) throw new Error("the rejected clear was not reported");
+  // Simulate other outstanding errors before retrying only the proxy clear.
+  vm.runInContext("profileProblem = 'Profile storage error'; persistenceProblem = 'Restart protection error'; routingReadProblem = 'Saved routing read error';", env.ctx);
+  env.ctx.chrome.proxy.settings.clear = original;
+  await vm.runInContext("clearProxy()", env.ctx);
+  eq(vm.runInContext("proxyProblem", env.ctx), "", "a successful clear retires the earlier operation error");
+  eq(vm.runInContext("[profileProblem, persistenceProblem, routingReadProblem]", env.ctx), ["Profile storage error", "Restart protection error", "Saved routing read error"], "independent failures are not cleared");
+});
+
+test("an old clear completion cannot erase a newer apply failure", async () => {
+  const env = makeEnv();
+  await flush();
+  env.status(RUNNING_AUTH);
+  await flush();
+  let finishClear;
+  env.ctx.chrome.proxy.settings.clear = (_details, cb) => { finishClear = cb; };
+  env.popup("down");
+  env.status({ state: "Stopped" });
+  await flush();
+  env.setLevelOfControl("not_controllable");
+  env.status(RUNNING_AUTH);
+  await flush();
+  finishClear();
+  await flush();
+  if (!vm.runInContext("proxyProblem", env.ctx).includes("locked by policy")) throw new Error("the stale clear completion erased a newer routing failure");
+});
+
+test("a successful park retires obsolete proxy progress without hiding unreadable routing rules", async () => {
+  const env = makeEnv();
+  await flush();
+  env.status(EXIT_RUNNING);
+  await flush();
+  const pending = [];
+  env.ctx.chrome.proxy.settings.get = (_details, cb) => pending.push(cb);
+  env.status(Object.assign({}, EXIT_RUNNING, { proxyPort: 2222 }));
+  await flush();
+  env.disconnect();
+  await flush();
+  const apply = pending.shift();
+  const park = pending.shift();
+  vm.runInContext("routingStorageFailed = true; routingReadProblem = 'Saved routing rules are unreadable';", env.ctx);
+  park({ levelOfControl: "controlled_by_this_extension" });
+  await flush();
+  apply({ levelOfControl: "controlled_by_this_extension" });
+  await flush();
+  eq(vm.runInContext("proxyProblem", env.ctx), "", "the park supersedes the pending apply's progress warning");
+  env.openPopup();
+  eq(env.popupMessages[env.popupMessages.length - 1].proxyProblem, "Saved routing rules are unreadable", "the independent read failure remains visible");
 });
 
 test("Chromium recognizes the actual policy-locked levelOfControl value", async () => {

@@ -304,6 +304,20 @@ type Server struct {
 	routes     []netip.Prefix
 }
 
+// SetRouting publishes a complete guard snapshot atomically. Native status
+// publication uses this rather than exposing intermediate setter combinations
+// to serving goroutines. The caller retains ownership of routes.
+func (s *Server) SetRouting(suffix string, exitActive bool, routes []netip.Prefix) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setMagicDNSSuffixLocked(suffix)
+	s.exitActive = exitActive
+	s.routes = slices.Clone(routes)
+}
+
 // SetSubnetRoutes replaces the routed subnets the guard allows.
 func (s *Server) SetSubnetRoutes(routes []netip.Prefix) {
 	if s == nil {
@@ -345,11 +359,15 @@ func (s *Server) ExitActive() bool {
 }
 
 func (s *Server) allow(host string) error {
-	routes := s.SubnetRoutes()
-	if s.ExitActive() {
+	s.mu.Lock()
+	suffix, exitActive, routes := s.suffix, s.exitActive, s.routes
+	s.mu.Unlock()
+	// Setters replace a cloned slice; this snapshot remains immutable after
+	// unlocking and cannot mix routes from one revision with another's mode.
+	if exitActive {
 		return allowExitHost(host, routes)
 	}
-	return allowTailnetHost(host, s.MagicDNSSuffix(), routes)
+	return allowTailnetHost(host, suffix, routes)
 }
 
 // SetMagicDNSSuffix updates the trusted custom-domain routing boundary.
@@ -357,20 +375,22 @@ func (s *Server) SetMagicDNSSuffix(suffix string) {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setMagicDNSSuffixLocked(suffix)
+}
+
+func (s *Server) setMagicDNSSuffixLocked(suffix string) {
 	clean := strings.Trim(suffix, ".")
 	if clean != "" && !validMagicDNSSuffix(clean) {
-		s.mu.Lock()
 		firstTime := s.badSuffix != clean
 		// Drop the previous suffix too, returning to the fail-closed base rules.
 		s.suffix, s.badSuffix = "", clean
-		s.mu.Unlock()
 		if firstTime {
 			log.Printf("ignoring the MagicDNS suffix %q: it is not a tailnet domain", clean)
 		}
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.suffix, s.badSuffix = clean, ""
 }
 

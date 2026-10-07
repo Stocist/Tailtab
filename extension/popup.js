@@ -77,6 +77,7 @@ function pillKind(msg, st, running) {
   if (!running) return st.state === "Starting" ? "warn" : "off";
   if (msg.proxyProblem) return "warn";
   if (st.exitNode && !st.exitNodeActive) return "bad";
+  if (msg.persistenceProblem) return "warn";
   return "ok";
 }
 
@@ -513,10 +514,12 @@ function render(msg) {
     warning.hidden = false;
     warning.className = "bad";
     warning.textContent = "Tailtab was updated. Reload the extension (edge://extensions or about:debugging) to finish.";
-  } else if (msg.proxyProblem) {
+  } else if (msg.proxyProblem || msg.persistenceProblem) {
     warning.hidden = false;
     warning.className = "";
-    warning.textContent = msg.proxyProblem;
+    // Persistence warnings do not change Connected/Connected via into "not
+    // routing", and remain visible alongside an independent proxy failure.
+    warning.textContent = [msg.proxyProblem, msg.persistenceProblem].filter(Boolean).join("\n");
   } else if (!msg.connected && !hostProblem) {
     warning.hidden = false;
     warning.className = "";

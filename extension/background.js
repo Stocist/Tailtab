@@ -49,7 +49,9 @@ let routingReload = null;
 function exitMode() {
   return !!routing.exitNode;
 }
+// Proxy-operation errors have a different lifetime from storage/profile errors.
 let proxyProblem = "";
+let routingReadProblem = "";
 let profileProblem = "";
 let persistenceProblem = "";
 let rulesSaveRevision = 0;
@@ -249,10 +251,8 @@ async function clearProxy() {
   const revision = ++proxyRevision;
   const failure = await writeProxySetting(revision, null);
   if (revision !== proxyRevision) return;
-  if (failure) {
-    proxyProblem = "The browser could not clear tailtab's proxy configuration: " + failure;
-    pushToPopups();
-  }
+  proxyProblem = failure ? "The browser could not clear tailtab's proxy configuration: " + failure : "";
+  pushToPopups();
 }
 
 // When the host disappears unexpectedly, keep the rules but point them at an
@@ -283,10 +283,8 @@ async function parkProxy() {
   }
   const failure = await writeProxySetting(revision, { mode: "pac_script", pacScript: { data: pac, mandatory: true } });
   if (revision !== proxyRevision) return;
-  if (failure) {
-    proxyProblem = "The browser rejected tailtab's proxy configuration: " + failure;
-    pushToPopups();
-  }
+  proxyProblem = failure ? "The browser rejected tailtab's proxy configuration: " + failure : "";
+  pushToPopups();
 }
 
 // Chromium persists PAC settings across worker restarts, but the native host
@@ -322,14 +320,14 @@ async function dropStaleProxy() {
           status = Object.assign({}, status, { tailnet: routing.tailnet, subnetRoutes: routing.subnetRoutes, exitNode: routing.exitNode });
         }
       }
-      if (routingStorageFailed) proxyProblem = "";
+      routingReadProblem = "";
       routingStorageFailed = false;
     }
   } catch (e) {
     if (routing === inherited) {
       // Do not guess split mode or overwrite unreadable saved exit/subnet rules.
       routingStorageFailed = true;
-      proxyProblem = "Saved routing rules could not be loaded. Browsing is blocked until storage recovers or the host confirms its routing state.";
+      routingReadProblem = "Saved routing rules could not be loaded. Browsing is blocked until storage recovers or the host confirms its routing state.";
       pushToPopups();
     }
   }
@@ -483,7 +481,7 @@ function setStatus(next) {
   const isRunning = next.state === "Running";
   const stoppedByUser = pendingStopState && next.state === pendingStopState;
   if (isRunning) {
-    if (routingStorageFailed) proxyProblem = "";
+    routingReadProblem = "";
     routingStorageFailed = false;
     routing = { tailnet: next.tailnet || "", subnetRoutes: next.subnetRoutes || [], exitNode: next.exitNode || "", enabled: true };
     // Rewrite whenever an embedded PAC input changes.
@@ -498,7 +496,7 @@ function setStatus(next) {
     }
   } else if (stoppedByUser) {
     // Only host-confirmed, explicit stops disable the retained rules.
-    if (routingStorageFailed) proxyProblem = "";
+    routingReadProblem = "";
     routingStorageFailed = false;
     routing = Object.assign({}, routing, { enabled: false });
     clearProxy();
@@ -563,8 +561,10 @@ function iconState() {
   const st = status;
   if (!nativePort || st.state === "Disconnected") return "attention";
   if (st.state === "Running") {
-    if (proxyProblem || profileProblem || persistenceProblem) return "blocked";
+    if (proxyProblem || routingReadProblem || profileProblem) return "blocked";
     if (st.exitNode && !st.exitNodeActive) return "blocked";
+    // Persistence affects restart protection, not the working live proxy.
+    if (persistenceProblem) return "attention";
     return "connected";
   }
   if (st.state === "NeedsLogin" || st.state === "NeedsMachineAuth" || st.state === "Starting") return "attention";
@@ -590,7 +590,12 @@ function updateIcon() {
 
 function pushToPopups() {
   updateIcon();
-  const payload = { status: status, proxyProblem: proxyProblem || profileProblem || persistenceProblem, browser: BROWSER, connected: !!nativePort, hostProblem: hostProblem, build: BUILD };
+  const payload = {
+    status: status,
+    proxyProblem: proxyProblem || routingReadProblem || profileProblem,
+    persistenceProblem: persistenceProblem,
+    browser: BROWSER, connected: !!nativePort, hostProblem: hostProblem, build: BUILD,
+  };
   for (const port of popups) {
     try {
       port.postMessage(payload);
