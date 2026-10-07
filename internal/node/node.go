@@ -62,6 +62,9 @@ type Peer struct {
 
 // Status is a snapshot of the node, shaped for the extension.
 type Status struct {
+	// Revision orders changed snapshots; callbacks can arrive out of order.
+	// This is host-internal metadata, not a native-messaging protocol field.
+	Revision uint64
 	// State passes ipn.State through so new states still reach the UI.
 	State   string
 	AuthURL string
@@ -86,7 +89,8 @@ type Status struct {
 	ControlURL string
 }
 
-// equal gates status notifications; omitted fields would suppress real changes.
+// equal gates status notifications; Revision is delivery metadata, not data.
+// Omitting any other field would suppress real changes.
 func (s Status) equal(o Status) bool {
 	return s.State == o.State &&
 		s.AuthURL == o.AuthURL &&
@@ -111,7 +115,8 @@ type Node struct {
 
 	cancel context.CancelFunc
 
-	mu sync.Mutex
+	mu       sync.Mutex
+	revision uint64
 	// Serialize restoration with user selections and account changes so a
 	// delayed restore cannot undo None or apply an id to another account.
 	exitMu sync.Mutex
@@ -838,9 +843,14 @@ func (n *Node) update(f func(*Status)) bool {
 	before := n.st
 	f(&n.st)
 	n.keepExitIntent(&n.st)
+	changed := !n.st.equal(before)
+	if changed {
+		n.revision++
+		n.st.Revision = n.revision
+	}
 	st := n.st
 	n.mu.Unlock()
-	if st.equal(before) {
+	if !changed {
 		return false
 	}
 	n.onChange(st)

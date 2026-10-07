@@ -50,6 +50,7 @@ function exitMode() {
   return !!routing.exitNode;
 }
 let proxyProblem = "";
+let profileProblem = "";
 let persistenceProblem = "";
 let rulesSaveRevision = 0;
 // Keep the secret token only in memory: never storage, popup messages, or logs.
@@ -562,7 +563,7 @@ function iconState() {
   const st = status;
   if (!nativePort || st.state === "Disconnected") return "attention";
   if (st.state === "Running") {
-    if (proxyProblem || persistenceProblem) return "blocked";
+    if (proxyProblem || profileProblem || persistenceProblem) return "blocked";
     if (st.exitNode && !st.exitNodeActive) return "blocked";
     return "connected";
   }
@@ -589,7 +590,7 @@ function updateIcon() {
 
 function pushToPopups() {
   updateIcon();
-  const payload = { status: status, proxyProblem: proxyProblem || persistenceProblem, browser: BROWSER, connected: !!nativePort, hostProblem: hostProblem, build: BUILD };
+  const payload = { status: status, proxyProblem: proxyProblem || profileProblem || persistenceProblem, browser: BROWSER, connected: !!nativePort, hostProblem: hostProblem, build: BUILD };
   for (const port of popups) {
     try {
       port.postMessage(payload);
@@ -678,9 +679,11 @@ async function initializeProfile() {
   try {
     const [id] = await Promise.all([loadProfileID(), loadControlURL(), proxySettled]);
     profileID = id;
+    profileProblem = "";
     sendInit();
+    pushToPopups();
   } catch (e) {
-    proxyProblem = "The saved browser profile could not be loaded. Tailtab will retry without creating a replacement identity.";
+    profileProblem = "The saved browser profile could not be loaded. Tailtab will retry without creating a replacement identity.";
     pushToPopups();
   } finally {
     initializingProfile = false;

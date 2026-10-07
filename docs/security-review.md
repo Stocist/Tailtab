@@ -8,7 +8,7 @@ Controlled callback ordering and storage failures exposed these follow-up issues
 
 - A delayed Chromium park could overwrite a recovered host's proxy, and a delayed apply could undo a confirmed disconnect. Proxy writes are now serialized and stale operations are discarded.
 - A rejected routing snapshot read could silently replace saved exit/subnet rules with empty split mode. Failed reads now block conservatively, leave the snapshot untouched, and retry on the heartbeat.
-- Profile-ID read errors now retry without generating a replacement identity.
+- Profile-ID read errors now retry without generating a replacement identity. A follow-up reproduction found that Firefox retained this warning after a successful retry; profile-read errors now have their own state, cleared on recovery without hiding independent routing or persistence failures. Regression coverage checks the actual popup state and toolbar icon, not just whether `init` was sent.
 - Persistence errors are caught and remain visible even when Chromium proxy setup succeeds.
 - The policy check now recognizes Chromium's actual `not_controllable` value.
 
@@ -19,6 +19,8 @@ Regression coverage includes delayed get/set callbacks, disabled snapshots, fres
 Concurrent LocalAPI reads exposed an old-account status response overwriting a completed switch. Delayed prefs could also resurrect a cleared exit or replace a confirmed choice. Routing generations now reject reads crossing a lifecycle change, while per-account confirmed intent is authoritative, including explicit None. Queued restoration is tested against a simultaneous clear.
 
 Unreadable exit-selection files keep routing paused and retry on a later update. A missing file is distinguished from an I/O error.
+
+A reported follow-up identified a pre-existing native callback ordering race: an older callback could finish after a newer one and restore stale exit-active/suffix/subnet guard state. Changed node snapshots now receive monotonically increasing, host-internal revisions under the node mutex. The backend serializes the complete callback guard updates and proxy initialization, rejects older revisions, and can take the latest committed snapshot when delivery was delayed. Tests delay an older callback until a newer inactive callback has completed and also exercise 128 concurrent callback deliveries. These demonstrate guard-state ordering and its fix; actual traffic leakage was not demonstrated.
 
 Browser URL parsing also exposed a routing mismatch: `::ffff:100.64.0.1` becomes `::ffff:6440:1`. Both browser rules and generated PAC scripts now unmap compressed/expanded hexadecimal IPv4-mapped IPv6. Shared browser/Go fixtures cover tailnet, subnet, loopback, private, link-local, reserved, and public cases.
 

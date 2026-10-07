@@ -19,6 +19,10 @@ type nodeBackend struct {
 	h     *host
 	node  *node.Node
 	proxy *proxy.Server
+
+	// Serialize complete guard updates and reject delayed older callbacks.
+	routingMu       sync.Mutex
+	appliedRevision uint64
 }
 
 func (b *nodeBackend) Init(profileID, browser, controlURL string) error {
@@ -30,31 +34,54 @@ func (b *nodeBackend) Init(profileID, browser, controlURL string) error {
 	if err != nil {
 		return err
 	}
+	b.installProxy(p)
+	log.Printf("proxy listening on 127.0.0.1:%d", p.Port())
+	return nil
+}
+
+// installProxy seeds the new listener under the same lock as callbacks. An
+// initialization snapshot must not overwrite a newer callback's guard either.
+func (b *nodeBackend) installProxy(p *proxy.Server) {
+	b.routingMu.Lock()
+	defer b.routingMu.Unlock()
 	b.h.mu.Lock()
 	b.proxy = p
 	b.h.proxyPort = p.Port()
 	b.h.mu.Unlock()
-	// The bus may report routing state before the proxy is assigned.
-	st := b.node.Status()
+	b.applyRoutingLocked(b.node.Status())
+}
+
+// applyRoutingLocked runs under routingMu, covering all three guard setters.
+func (b *nodeBackend) applyRoutingLocked(st node.Status) bool {
+	if st.Revision < b.appliedRevision {
+		return false
+	}
+	b.h.mu.Lock()
+	p := b.proxy
+	b.h.mu.Unlock()
+	if p == nil {
+		return false // installProxy will seed the latest snapshot after binding.
+	}
 	p.SetMagicDNSSuffix(st.Tailnet)
+	// Widen only for an active exit node; selected but offline fails closed.
 	p.SetExitActive(st.ExitNodeActive)
 	p.SetSubnetRoutes(parseRoutes(st.SubnetRoutes))
-	log.Printf("proxy listening on 127.0.0.1:%d", p.Port())
-	return nil
+	b.appliedRevision = st.Revision
+	return true
 }
 
 // statusChanged updates guard state before notifying the extension. Keeping
 // this out of Status avoids mutating routing as a read side effect.
 func (b *nodeBackend) statusChanged(st node.Status) {
-	b.h.mu.Lock()
-	p := b.proxy
-	b.h.mu.Unlock()
-	// SetMagicDNSSuffix validates the control-provided suffix; nil is safe here.
-	p.SetMagicDNSSuffix(st.Tailnet)
-	// Widen only for an active exit node; selected but offline fails closed.
-	p.SetExitActive(st.ExitNodeActive)
-	p.SetSubnetRoutes(parseRoutes(st.SubnetRoutes))
-	b.h.pushStatus()
+	b.routingMu.Lock()
+	defer b.routingMu.Unlock()
+	// A callback may have waited while the node committed more changes.
+	if latest := b.node.Status(); latest.Revision > st.Revision {
+		st = latest
+	}
+	if b.applyRoutingLocked(st) {
+		b.h.pushStatus()
+	}
 }
 
 // Browser names cross into a control-plane DNS label and must stay bounded.

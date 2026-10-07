@@ -171,7 +171,8 @@ function makeEnv(options) {
 
 function makeFirefoxEnv(options) {
   const opts = options || {};
-  const log = { onRequest: null, sent: [], sentFull: [], timers: [], sessionSet: [], localSet: [] };
+  const log = { onRequest: null, sent: [], sentFull: [], timers: [], sessionSet: [], localSet: [], icons: [] };
+  const popupMessages = [];
   const mkEvent = () => {
     const fns = [];
     return { addListener: (f) => fns.push(f), _fire: (...a) => fns.forEach((f) => f(...a)) };
@@ -211,7 +212,7 @@ function makeFirefoxEnv(options) {
       session: { get: async () => (opts.session || {}), set: async (v) => { log.sessionSet.push(v); } },
     },
     tabs: { create() {} },
-    action: { setIcon() {} },
+    action: { setIcon: (d) => { log.icons.push(d.path && d.path[16]); } },
     alarms: { create() {}, onAlarm: mkEvent() },
   };
   const sandbox = {
@@ -238,15 +239,20 @@ function makeFirefoxEnv(options) {
       ));
     },
     disconnect() { nativePort.onDisconnect._fire(); },
-    popup(cmd) {
+    popupMessages: popupMessages,
+    openPopup() {
       const port = {
         name: "popup",
         sender: { id: browserApi.runtime.id, url: browserApi.runtime.getURL("popup.html") },
         onMessage: mkEvent(),
         onDisconnect: mkEvent(),
-        postMessage() {},
+        postMessage: (m) => popupMessages.push(m),
       };
       browserApi.runtime.onConnect._fire(port);
+      return port;
+    },
+    popup(cmd) {
+      const port = this.openPopup();
       port.onMessage._fire(typeof cmd === "string" ? { cmd: cmd } : cmd);
     },
     runNextTimer() {
@@ -2165,6 +2171,48 @@ test("profile storage errors never generate a replacement identity and are retri
   await flush();
   const init = env.log.sentFull.find((m) => m.cmd === "init");
   eq(init.profileID, "0f8fad5b-d9cb-469f-a165-70867728950e", "the original profile ID is recovered");
+});
+
+test("Firefox clears the profile-read warning after retry and reports live routing honestly", async () => {
+  let failing = true;
+  const env = makeFirefoxEnv({ localGet: async (key) => {
+    if (key === "profileID" && failing) throw new Error("profile storage unavailable");
+    return undefined;
+  } });
+  env.openPopup();
+  await flush();
+  const before = env.popupMessages[env.popupMessages.length - 1];
+  if (!before.proxyProblem.includes("saved browser profile")) throw new Error("the initial profile error was not reported");
+  failing = false;
+  env.fireAlarm("tailtab-heartbeat");
+  await flush();
+  eq(env.popupMessages[env.popupMessages.length - 1].proxyProblem, "", "recovered profile initialization clears its own warning");
+  env.status(RUNNING_AUTH);
+  await flush();
+  eq(env.resolve("http://wiki/")[0].password, TOKEN, "Firefox is routing through the current host");
+  const ui = openPopupUI();
+  ui.push(env.popupMessages[env.popupMessages.length - 1]);
+  eq(ui.els.state.textContent, "Connected", "the popup no longer falsely reports not routing");
+  eq(ui.els.warning.hidden, true, "the obsolete warning is gone");
+  eq(env.log.icons[env.log.icons.length - 1], "icons/connected/icon16.png", "the toolbar no longer reports a routing problem");
+});
+
+test("profile recovery does not clear independent routing or persistence warnings", async () => {
+  for (const reason of ["proxyProblem", "persistenceProblem"]) {
+    let failing = true;
+    const env = makeFirefoxEnv({ localGet: async (key) => {
+      if (key === "profileID" && failing) throw new Error("profile storage unavailable");
+      return undefined;
+    } });
+    env.openPopup();
+    await flush();
+    vm.runInContext(reason + " = 'Independent routing warning'", env.ctx);
+    failing = false;
+    env.fireAlarm("tailtab-heartbeat");
+    await flush();
+    eq(vm.runInContext("profileProblem", env.ctx), "", "the recovered profile warning is cleared");
+    eq(env.popupMessages[env.popupMessages.length - 1].proxyProblem, "Independent routing warning", "unrelated warnings survive profile recovery");
+  }
 });
 
 test("canonical IPv4-mapped URLs retain the profile's tailnet and subnet routing", async () => {

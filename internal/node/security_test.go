@@ -22,6 +22,28 @@ func awaitSecuritySignal(t *testing.T, ch <-chan struct{}) {
 	}
 }
 
+func TestStatusRevisionsOrderChangedSnapshotsWithoutNotifyingOnNoOps(t *testing.T) {
+	var seen []Status
+	n := New(func(st Status) { seen = append(seen, st) })
+	if n.update(func(*Status) {}) || n.Status().Revision != 0 {
+		t.Fatal("an initial no-op advanced the revision")
+	}
+	n.update(func(st *Status) { st.State = "Running" })
+	if n.update(func(st *Status) { st.State = "Running" }) || n.Status().Revision != 1 {
+		t.Fatal("a duplicate status advanced the revision or notified")
+	}
+	n.update(func(st *Status) { st.ExitNodeActive = true })
+	n.update(func(st *Status) { st.ExitNodeActive = false })
+	if len(seen) != 3 || n.Status().Revision != 3 {
+		t.Fatalf("changed snapshots were not revisioned correctly: %+v", seen)
+	}
+	for i, st := range seen {
+		if st.Revision != uint64(i+1) {
+			t.Fatalf("snapshot %d has revision %d", i, st.Revision)
+		}
+	}
+}
+
 func TestDelayedRefreshCannotUndoAccountSwitch(t *testing.T) {
 	n := New(nil)
 	n.dir = t.TempDir()
