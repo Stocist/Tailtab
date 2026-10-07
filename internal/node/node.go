@@ -112,8 +112,11 @@ type Node struct {
 	cancel context.CancelFunc
 
 	mu sync.Mutex
-	ts *tsnet.Server
-	lc *local.Client
+	// Serialize restoration with user selections and account changes so a
+	// delayed restore cannot undo None or apply an id to another account.
+	exitMu sync.Mutex
+	ts     *tsnet.Server
+	lc     *local.Client
 	// loginRequested prevents duplicate sessions during one NeedsLogin episode.
 	loginRequested bool
 	// loginWarning survives health and state notifications arriving out of order.
@@ -133,10 +136,11 @@ type Node struct {
 	// controlURL is pinned per browser profile to prevent account repointing.
 	controlURL string
 	notes      []string
-	// exitRestored limits restoration to once per account and process.
-	exitRestored map[string]bool
-	started      bool
-	st           Status
+	// exitRestored records successful restoration for the current activation.
+	exitRestored    map[string]bool
+	accountChanging bool
+	started         bool
+	st              Status
 }
 
 // New returns a Node that calls onChange whenever its status changes.
@@ -497,33 +501,33 @@ func (n *Node) refresh(ctx context.Context) bool {
 			haveAccounts = true
 		}
 	}
-	var restore string
+	var restore, account string
 	changed := n.update(func(st *Status) {
-		applyIPNStatus(st, s)
-		n.vetAuthURL(st)
 		if haveAccounts {
+			current := activeAccountID(accounts)
+			if current != activeAccountID(st.Accounts) {
+				// Never carry another account's selection into this netmap.
+				st.ExitNode = ""
+				st.ExitNodeActive = false
+				delete(n.exitRestored, current)
+			}
 			st.Accounts = accounts
 		}
-		// Restore only an offer from this account's current tailnet.
-		if st.ExitNode == "" && st.State == ipn.Running.String() {
-			if account := activeAccountID(st.Accounts); account != "" && !n.exitRestored[account] {
-				if id := readStateFile(n.dir, exitNodeFileFor(account)); id != "" {
-					// Do not consume the one restore before the netmap arrives.
-					if slices.ContainsFunc(st.ExitNodes, func(e ExitNode) bool { return e.ID == id }) {
-						restore = id
-						if n.exitRestored == nil {
-							n.exitRestored = map[string]bool{}
-						}
-						n.exitRestored[account] = true
-					}
-				}
+		applyIPNStatus(st, s)
+		n.vetAuthURL(st)
+		// Publish the saved intent *before* Running reaches the extension,
+		// even when this exit node is missing from the netmap entirely.
+		n.keepExitIntent(st)
+		account = activeAccountID(st.Accounts)
+		if st.State == ipn.Running.String() && account != "" && !n.exitRestored[account] {
+			id := readStateFile(n.dir, exitNodeFileFor(account))
+			if id != "" && st.ExitNode == id && slices.ContainsFunc(st.ExitNodes, func(e ExitNode) bool { return e.ID == id }) {
+				restore = id
 			}
 		}
 	})
 	if restore != "" {
-		if err := n.setExitNodePref(ctx, restore); err != nil {
-			log.Printf("restoring the exit node %q: %v", restore, err)
-		}
+		n.restoreExitNode(ctx, account, restore)
 	}
 	return changed
 }
@@ -712,7 +716,8 @@ func applyExitNodes(st *Status, s *ipnstate.Status) {
 	})
 	st.ExitNodes = nodes
 	// Traffic leaves only through a present, online exit node.
-	st.ExitNodeActive = s.ExitNodeStatus != nil && s.ExitNodeStatus.Online
+	st.ExitNodeActive = s.ExitNodeStatus != nil && s.ExitNodeStatus.Online &&
+		(st.ExitNode == "" || string(s.ExitNodeStatus.ID) == st.ExitNode)
 }
 
 // healthWarnings sorts output for stable comparisons and preserves the login
@@ -740,11 +745,58 @@ func healthWarnings(hs *health.State) (warnings []string, loginWarning string) {
 	return warnings, loginWarning
 }
 
+// keepExitIntent runs under mu at every publication boundary, including the
+// early Running/prefs notification that arrives before refresh knows the account.
+func (n *Node) keepExitIntent(st *Status) {
+	account := activeAccountID(st.Accounts)
+	if n.accountChanging || (st.State == ipn.Running.String() && n.readProfiles != nil && account == "") {
+		// Until the active account is known, its saved exit selection is unknown
+		// too. Starting keeps the extension's inherited kill switch parked.
+		st.State = ipn.Starting.String()
+	}
+	if st.ExitNode == "" && account != "" {
+		if id := readStateFile(n.dir, exitNodeFileFor(account)); id != "" {
+			st.ExitNode = id
+			st.ExitNodeActive = false
+		}
+	}
+	if st.State != ipn.Running.String() {
+		st.ExitNodeActive = false
+	}
+}
+
+func (n *Node) restoreExitNode(ctx context.Context, account, id string) {
+	n.exitMu.Lock()
+	defer n.exitMu.Unlock()
+	n.mu.Lock()
+	// The selection or account may have changed while the restore waited for
+	// a user command. Recheck before touching the backend preferences.
+	current := activeAccountID(n.st.Accounts)
+	valid := current == account && n.st.State == ipn.Running.String() &&
+		!n.exitRestored[account] && n.st.ExitNode == id &&
+		readStateFile(n.dir, exitNodeFileFor(account)) == id
+	n.mu.Unlock()
+	if !valid {
+		return
+	}
+	if err := n.setExitNodePref(ctx, id); err != nil {
+		log.Printf("restoring the exit node %q: %v", id, err)
+		return // A later refresh retries; the saved intent still blocks browsing.
+	}
+	n.mu.Lock()
+	if n.exitRestored == nil {
+		n.exitRestored = map[string]bool{}
+	}
+	n.exitRestored[account] = true
+	n.mu.Unlock()
+}
+
 // update notifies outside the lock and suppresses unchanged bus updates.
 func (n *Node) update(f func(*Status)) bool {
 	n.mu.Lock()
 	before := n.st
 	f(&n.st)
+	n.keepExitIntent(&n.st)
 	st := n.st
 	n.mu.Unlock()
 	if st.equal(before) {
@@ -782,6 +834,8 @@ func (n *Node) SetWantRunning(up bool) error {
 //
 // Exit-node LAN access stays disabled; private destinations fail closed.
 func (n *Node) SetExitNode(id string) error {
+	n.exitMu.Lock()
+	defer n.exitMu.Unlock()
 	n.mu.Lock()
 	edit := n.editPrefs
 	known := slices.ContainsFunc(n.st.ExitNodes, func(e ExitNode) bool { return e.ID == id })
@@ -798,17 +852,27 @@ func (n *Node) SetExitNode(id string) error {
 	if err := n.setExitNodePref(ctx, id); err != nil {
 		return err
 	}
-	// Persist per account because tsnet resets preferences at startup.
-	n.mu.Lock()
-	dir := n.dir
-	account := activeAccountID(n.st.Accounts)
-	n.mu.Unlock()
-	if account != "" {
-		if err := writeStateFile(dir, exitNodeFileFor(account), id); err != nil {
-			log.Printf("remembering the exit node: %v", err)
+	// Persist and publish together under mu: an empty prefs notification may
+	// have raced the edit, but it must not resurrect the previous selection.
+	var saveErr error
+	n.update(func(st *Status) {
+		account := activeAccountID(st.Accounts)
+		if account != "" {
+			if err := writeStateFile(n.dir, exitNodeFileFor(account), id); err != nil {
+				saveErr = fmt.Errorf("remembering the exit node: %w", err)
+				return
+			}
+			if n.exitRestored == nil {
+				n.exitRestored = map[string]bool{}
+			}
+			n.exitRestored[account] = true
 		}
-	}
-	return nil
+		if st.ExitNode != id || id == "" {
+			st.ExitNodeActive = false
+		}
+		st.ExitNode = id
+	})
+	return saveErr
 }
 
 func (n *Node) setExitNodePref(ctx context.Context, id string) error {
@@ -842,7 +906,10 @@ func (n *Node) SwitchAccount(id string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	n.exitMu.Lock()
+	defer n.finishAccountChange()
 	n.update(func(st *Status) {
+		n.accountChanging = true
 		n.clearAccountState(st)
 		n.loginRequested = false
 	})
@@ -852,9 +919,28 @@ func (n *Node) SwitchAccount(id string) error {
 	return n.reapplyPrefs(ctx)
 }
 
+// finishAccountChange releases preference restoration only after the backend
+// operation has finished, then reads the actual active account (also on error).
+func (n *Node) finishAccountChange() {
+	n.update(func(st *Status) { n.accountChanging = false })
+	n.exitMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	n.refresh(ctx)
+	// NeedsLogin may have arrived while accountChanging kept the node parked.
+	// Do not rely on another bus event to begin this account's login.
+	if n.wantLogin() {
+		if err := n.requestLogin(ctx); err != nil {
+			log.Printf("requesting a login URL after an account change: %v", err)
+		}
+	}
+}
+
 // clearAccountState prevents old-account data surviving until new bus state.
 func (n *Node) clearAccountState(st *Status) {
 	n.loginRefused = false
+	st.State = ipn.Starting.String()
+	st.Accounts = nil
 	st.AuthURL = ""
 	st.Error = ""
 	st.Tailnet = ""
@@ -903,7 +989,10 @@ func (n *Node) AddAccount(controlURL string) error {
 	controlURL = pinned
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	n.exitMu.Lock()
+	defer n.finishAccountChange()
 	n.update(func(st *Status) {
+		n.accountChanging = true
 		n.clearAccountState(st)
 		n.loginRequested = false
 	})

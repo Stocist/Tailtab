@@ -163,7 +163,8 @@ function makeEnv(options) {
   };
 }
 
-function makeFirefoxEnv() {
+function makeFirefoxEnv(options) {
+  const opts = options || {};
   const log = { onRequest: null, sent: [], sentFull: [], timers: [], sessionSet: [], localSet: [] };
   const mkEvent = () => {
     const fns = [];
@@ -191,10 +192,13 @@ function makeFirefoxEnv() {
     proxy: { onRequest: { addListener: (fn) => { log.onRequest = fn; } } },
     storage: {
       local: {
-        get: async () => ({ profileID: "0f8fad5b-d9cb-469f-a165-70867728950e" }),
+        get: async (key) => {
+          if (key === "rules" && opts.rulesPromise) return opts.rulesPromise;
+          return Object.assign({ profileID: "0f8fad5b-d9cb-469f-a165-70867728950e" }, opts.local || {});
+        },
         set: async (v) => { log.localSet.push(v); },
       },
-      session: { get: async () => ({}), set: async (v) => { log.sessionSet.push(v); } },
+      session: { get: async () => (opts.session || {}), set: async (v) => { log.sessionSet.push(v); } },
     },
     tabs: { create() {} },
     action: { setIcon() {} },
@@ -222,6 +226,23 @@ function makeFirefoxEnv() {
         { event: "status", state: "", proxyPort: 0, tailnet: "" },
         fields
       ));
+    },
+    disconnect() { nativePort.onDisconnect._fire(); },
+    popup(cmd) {
+      const port = {
+        name: "popup",
+        sender: { id: browserApi.runtime.id, url: browserApi.runtime.getURL("popup.html") },
+        onMessage: mkEvent(),
+        onDisconnect: mkEvent(),
+        postMessage() {},
+      };
+      browserApi.runtime.onConnect._fire(port);
+      port.onMessage._fire(typeof cmd === "string" ? { cmd: cmd } : cmd);
+    },
+    runNextTimer() {
+      const t = log.timers.shift();
+      if (!t) throw new Error("no timer was scheduled");
+      t.fn();
     },
     resolve(url) {
       if (!log.onRequest) throw new Error("no proxy.onRequest listener was registered");
@@ -909,8 +930,8 @@ test("Firefox sends the credential with the SOCKS proxy info", async () => {
   await flush();
 
   eq(env.resolve("http://wiki/"),
-    { type: "socks", host: "127.0.0.1", port: 64378, proxyDNS: true, username: "tailtab", password: TOKEN },
-    "a tailnet host");
+    [{ type: "socks", host: "127.0.0.1", port: 64378, proxyDNS: true, username: "tailtab", password: TOKEN }, null],
+    "a tailnet host, with no browser-proxy fallback");
   eq(env.resolve("https://github.com/"), { type: "direct" }, "the public internet");
 
   if (env.log.localSet.some((v) => JSON.stringify(v).indexOf(TOKEN) !== -1)) {
@@ -925,7 +946,7 @@ test("Firefox still proxies a tailnet host before the token arrives", async () =
   await flush();
   // Without credentials, fail at the proxy rather than leak to public DNS.
   eq(env.resolve("http://wiki/"),
-    { type: "socks", host: "127.0.0.1", port: 64378, proxyDNS: true }, "a tailnet host with no token");
+    [{ type: "socks", host: "127.0.0.1", port: 64378, proxyDNS: true }, null], "a tailnet host with no token");
 });
 
 // Chromium rejects the whole PAC if stringified source includes non-ASCII.
@@ -1121,7 +1142,7 @@ test("Firefox keeps sending everything to the proxy when the exit node is offlin
   await flush();
   env.status(Object.assign({}, EXIT_RUNNING, { exitNodeActive: false }));
   await flush();
-  const via = { type: "socks", host: "127.0.0.1", port: 64378, proxyDNS: true, username: "tailtab", password: TOKEN };
+  const via = [{ type: "socks", host: "127.0.0.1", port: 64378, proxyDNS: true, username: "tailtab", password: TOKEN }, null];
   eq(env.resolve("https://github.com/"), via, "the public internet with the exit node offline");
   eq(env.resolve("http://192.168.1.1/"), { type: "direct" }, "the LAN is still direct");
 });
@@ -1152,7 +1173,7 @@ test("Firefox routes through the exit node too", async () => {
   env.status(EXIT_RUNNING);
   await flush();
 
-  const via = { type: "socks", host: "127.0.0.1", port: 64378, proxyDNS: true, username: "tailtab", password: TOKEN };
+  const via = [{ type: "socks", host: "127.0.0.1", port: 64378, proxyDNS: true, username: "tailtab", password: TOKEN }, null];
   eq(env.resolve("https://github.com/"), via, "the public internet in exit mode");
   eq(env.resolve("http://wiki/"), via, "a tailnet host in exit mode");
   eq(env.resolve("http://192.168.1.1/"), { type: "direct" }, "the LAN in exit mode");
@@ -1247,6 +1268,21 @@ test("no exit nodes means no picker", () => {
   });
   eq(ui.els.exitrow.hidden, true, "the picker is hidden on a tailnet with no exit node");
   eq(ui.els.state.textContent, "Connected", "state line");
+});
+
+test("a removed exit node remains visible and can be cleared even with no offers", () => {
+  for (const nodes of [[], [{ id: "other-node", name: "other", online: true }]]) {
+    const ui = openPopupUI();
+    ui.push({ connected: true, status: { state: "Running", exitNode: "removed-node", exitNodeActive: false, exitNodes: nodes } });
+    eq(ui.els.exitrow.hidden, false, "the picker remains available");
+    eq(ui.els.exitnode.value, "removed-node", "the saved selection is shown");
+    const missing = ui.exitOptions().find((o) => o.value === "removed-node");
+    eq(missing, { value: "removed-node", label: "Selected exit node (unavailable)", disabled: true }, "the missing peer gets an honest placeholder");
+    if (!ui.els.state.textContent.includes("blocked")) throw new Error("the popup did not report blocked browsing");
+    ui.chooseExitNode("");
+    eq(ui.sent[ui.sent.length - 1], { cmd: "exitnode", id: "" }, "None asks the host to release the kill switch");
+    eq(ui.els.state.textContent, "Connected, exit node offline — browsing blocked", "the UI does not claim success before host confirmation");
+  }
 });
 
 test("picking an exit node asks the host and waits for it", () => {
@@ -1539,7 +1575,7 @@ test("Firefox proxies a routed subnet address", async () => {
   await flush();
   env.status(Object.assign({}, RUNNING, { proxyToken: "tok", subnetRoutes: ["10.42.0.0/16"] }));
   await flush();
-  eq(env.resolve("http://10.42.7.1:8080/").type, "socks", "routed address");
+  eq(env.resolve("http://10.42.7.1:8080/")[0].type, "socks", "routed address");
   eq(env.resolve("http://10.43.0.1/").type, "direct", "unrouted address");
 });
 
@@ -1652,7 +1688,7 @@ test("the rules snapshot in storage.local feeds the startup park after a browser
   first.status(Object.assign({}, RUNNING, { tailnet: "corp.example.com", subnetRoutes: ["10.42.0.0/16"] }));
   await flush();
   const snap = first.log.localSet.filter((v) => v.rules).pop();
-  eq(snap.rules, { tailnet: "corp.example.com", subnetRoutes: ["10.42.0.0/16"], exitNode: "" }, "the snapshot holds the routing facts and nothing else");
+  eq(snap.rules, { tailnet: "corp.example.com", subnetRoutes: ["10.42.0.0/16"], exitNode: "", enabled: true }, "the snapshot holds the routing intent and nothing else");
 
   const env = makeEnv({ levelOfControl: "controlled_by_this_extension", local: { rules: snap.rules } });
   await flush();
@@ -1669,6 +1705,209 @@ test("the startup park carries the last known rules, not blank ones", async () =
   const find = vm.runInNewContext(env.log.lastPac + "\nFindProxyForURL", {});
   eq(find("https://github.com/", "github.com"), "PROXY 0.0.0.1:1", "exit mode from before the restart is still in force (kill switch)");
   eq(find("http://192.168.0.5/", "192.168.0.5"), "DIRECT", "the LAN stays local");
+});
+
+test("a crash retains routed subnets through empty recovery statuses and a browser restart", async () => {
+  const env = makeEnv();
+  await flush();
+  env.status(Object.assign({}, RUNNING, { tailnet: "corp.example.com", subnetRoutes: ["192.168.50.0/24", "fd00:42::/64"] }));
+  await flush();
+  env.disconnect();
+  await flush();
+  const find = vm.runInNewContext(env.log.lastPac + "\nFindProxyForURL", {});
+  eq(find("http://192.168.50.10/", "192.168.50.10"), "PROXY 0.0.0.1:1", "the IPv4 subnet stays parked");
+  eq(find("http://[fd00:42::10]/", "fd00:42::10"), "PROXY 0.0.0.1:1", "the IPv6 subnet stays parked");
+
+  env.runNextTimer();
+  env.status({ state: "NoState", proxyPort: 2222 });
+  env.status({ state: "Starting", proxyPort: 2222 });
+  await flush();
+  const snap = env.log.localSet.filter((v) => v.rules).pop().rules;
+  eq(snap.subnetRoutes, ["192.168.50.0/24", "fd00:42::/64"], "empty recovery status cannot erase the saved subnets");
+  const restarted = makeEnv({ levelOfControl: "controlled_by_this_extension", local: { rules: snap }, session: { status: { state: "Starting" } } });
+  await flush();
+  const afterRestart = vm.runInNewContext(restarted.log.lastPac + "\nFindProxyForURL", {});
+  eq(afterRestart("http://192.168.50.10/", "192.168.50.10"), "PROXY 0.0.0.1:1", "the durable rules win over incomplete session status");
+
+  env.status(Object.assign({}, RUNNING, { proxyPort: 2222, subnetRoutes: [] }));
+  await flush();
+  const recovered = vm.runInNewContext(env.log.lastPac + "\nFindProxyForURL", {});
+  eq(recovered("http://192.168.50.10/", "192.168.50.10"), "DIRECT", "a confirmed Running status can remove a route");
+});
+
+test("Firefox parks split-tunnel destinations after a crash and reuses only the new host credential", async () => {
+  const env = makeFirefoxEnv();
+  await flush();
+  env.status(Object.assign({}, RUNNING_AUTH, { tailnet: "corp.example.com", subnetRoutes: ["10.42.0.0/16"] }));
+  env.disconnect();
+  await flush();
+  const parked = [{ type: "socks", host: "0.0.0.1", port: 1, proxyDNS: true }, null];
+  for (const url of ["http://wiki/", "http://nas.corp.example.com/", "http://10.42.7.1/"]) {
+    eq(env.resolve(url), parked, url + " fails closed without a stale token");
+  }
+  eq(env.resolve("https://github.com/"), { type: "direct" }, "ordinary split-tunnel browsing stays direct");
+  env.runNextTimer();
+  env.status({ state: "Starting", proxyPort: 2222, proxyToken: "new-token" });
+  eq(env.resolve("http://10.42.7.1/"), parked, "a starting host is not ready to route");
+  env.status(Object.assign({}, RUNNING, { proxyPort: 2222, proxyToken: "new-token", subnetRoutes: ["10.42.0.0/16"] }));
+  eq(env.resolve("http://10.42.7.1/"), [{ type: "socks", host: "127.0.0.1", port: 2222, proxyDNS: true, username: "tailtab", password: "new-token" }, null], "the recovered host uses its own port and credential");
+});
+
+test("Firefox keeps the exit-mode kill switch through host loss and recovery", async () => {
+  const env = makeFirefoxEnv();
+  await flush();
+  env.status(EXIT_RUNNING);
+  env.disconnect();
+  await flush();
+  const parked = [{ type: "socks", host: "0.0.0.1", port: 1, proxyDNS: true }, null];
+  eq(env.resolve("https://github.com/"), parked, "public traffic is blocked after the crash");
+  eq(env.resolve("http://192.168.1.1/"), { type: "direct" }, "unrouted LAN remains local");
+  env.runNextTimer();
+  env.status({ state: "NoState", proxyPort: 2222 });
+  env.status({ state: "NeedsLogin", proxyPort: 2222 });
+  eq(env.resolve("https://github.com/"), parked, "intermediate host statuses cannot clear exit intent");
+  env.status(Object.assign({}, EXIT_RUNNING, { proxyPort: 2222, exitNodeActive: false }));
+  eq(env.resolve("https://github.com/")[0].host, "127.0.0.1", "the inactive exit selection reaches the recovered host's guard");
+});
+
+test("Firefox waits for durable rules on event-page startup, without restoring ports or tokens", async () => {
+  let resolveRules;
+  const rulesPromise = new Promise((resolve) => { resolveRules = resolve; });
+  const env = makeFirefoxEnv({ rulesPromise: rulesPromise, session: { status: { state: "Running", proxyPort: 64378, proxyToken: "stale-token" } } });
+  const request = env.resolve("https://github.com/");
+  if (!request || typeof request.then !== "function") throw new Error("a startup request did not wait for routing intent");
+  await flush();
+  eq(env.log.localSet, [], "startup does not overwrite the snapshot");
+  resolveRules({ rules: { tailnet: "corp.example.com", subnetRoutes: ["10.42.0.0/16"], exitNode: "n1" } });
+  eq(await request, [{ type: "socks", host: "0.0.0.1", port: 1, proxyDNS: true }, null], "saved exit mode blocks before a host answers");
+  eq(env.resolve("http://10.42.7.1/")[0].host, "0.0.0.1", "saved routes are retained too");
+  eq(vm.runInContext("proxyToken", env.ctx), "", "the stale token was not restored");
+});
+
+test("a fast Firefox host cannot be overwritten by delayed startup rules", async () => {
+  let resolveRules;
+  const rulesPromise = new Promise((resolve) => { resolveRules = resolve; });
+  const env = makeFirefoxEnv({ rulesPromise: rulesPromise });
+  env.status(Object.assign({}, RUNNING_AUTH, { tailnet: "new.example.com", subnetRoutes: ["10.43.0.0/16"] }));
+  resolveRules({ rules: { tailnet: "old.example.com", subnetRoutes: ["10.42.0.0/16"], exitNode: "old-exit" } });
+  await flush();
+  eq(env.resolve("https://github.com/"), { type: "direct" }, "the old exit selection cannot replace live split mode");
+  eq(env.resolve("http://nas.new.example.com/")[0].host, "127.0.0.1", "fresh custom names use the current host");
+  eq(env.resolve("http://10.43.7.1/")[0].host, "127.0.0.1", "fresh routes use the current host");
+  eq(env.resolve("http://10.42.7.1/"), { type: "direct" }, "old routes are not resurrected");
+  const rules = env.log.localSet.filter((v) => v.rules).pop().rules;
+  eq(rules.tailnet, "new.example.com", "fresh rules are persisted after startup settles");
+});
+
+test("Firefox restores split rules from session storage when no durable snapshot exists", async () => {
+  const env = makeFirefoxEnv({ session: { status: { state: "Running", proxyPort: 64378, tailnet: "corp.example.com", subnetRoutes: ["10.42.0.0/16"], proxyToken: "stale" } } });
+  await flush();
+  eq(env.resolve("http://nas.corp.example.com/")[0].host, "0.0.0.1", "custom names stay blocked");
+  eq(env.resolve("http://10.42.7.1/")[0].host, "0.0.0.1", "routed subnets stay blocked");
+  eq(env.resolve("https://github.com/"), { type: "direct" }, "the public internet stays direct");
+});
+
+test("Firefox clears routing only after a confirmed user disconnect or logout", async () => {
+  for (const command of ["down", "logout"]) {
+    const env = makeFirefoxEnv();
+    await flush();
+    env.status(EXIT_RUNNING);
+    env.popup(command);
+    eq(env.resolve("https://github.com/")[0].host, "127.0.0.1", "the command alone does not clear routing");
+    env.status({ state: command === "down" ? "Stopped" : "NeedsLogin", proxyPort: 64378 });
+    eq(env.resolve("https://github.com/"), { type: "direct" }, "the confirmed stop releases public traffic");
+    eq(env.resolve("http://wiki/"), { type: "direct" }, "the confirmed stop releases tailnet traffic");
+    const rules = env.log.localSet.filter((v) => v.rules).pop().rules;
+    eq(rules.enabled, false, "the explicit stop is remembered");
+    const restarted = makeFirefoxEnv({ local: { rules: rules } });
+    await flush();
+    eq(restarted.resolve("https://github.com/"), { type: "direct" }, "startup does not revive a disabled kill switch");
+    env.status(EXIT_RUNNING);
+    eq(env.resolve("https://github.com/")[0].host, "127.0.0.1", "a confirmed reconnection restores routing");
+  }
+});
+
+test("an intermediate Running status does not cancel a user-requested stop", async () => {
+  for (const make of [makeEnv, makeFirefoxEnv]) {
+    const env = make();
+    await flush();
+    env.status(EXIT_RUNNING);
+    await flush();
+    env.popup("down");
+    env.status(EXIT_RUNNING); // A prefs update can precede the Stopped event.
+    await flush();
+    env.status({ state: "Stopped", proxyPort: 64378 });
+    await flush();
+    eq(env.log.localSet.filter((v) => v.rules).pop().rules.enabled, false, "the confirmed stop is still explicit");
+    if (env.resolve) eq(env.resolve("https://github.com/"), { type: "direct" }, "Firefox releases routing");
+    else eq(env.log.clear, ["regular"], "Chromium releases routing");
+  }
+});
+
+test("only the same host's matching stop state can release the kill switch", async () => {
+  const wrongState = makeFirefoxEnv();
+  await flush();
+  wrongState.status(EXIT_RUNNING);
+  wrongState.popup("down");
+  wrongState.status({ state: "NeedsLogin", proxyPort: 64378 });
+  eq(wrongState.resolve("https://github.com/")[0].host, "0.0.0.1", "NeedsLogin is not confirmation of Disconnect");
+
+  for (const command of ["down", "logout"]) {
+    const env = makeFirefoxEnv();
+    await flush();
+    env.status(EXIT_RUNNING);
+    env.popup(command);
+    env.disconnect();
+    env.runNextTimer();
+    env.status({ state: command === "down" ? "Stopped" : "NeedsLogin", proxyPort: 2222 });
+    eq(env.resolve("https://github.com/")[0].host, "0.0.0.1", "a replacement host cannot confirm the previous process's command");
+  }
+});
+
+test("a disabled Chromium routing snapshot clears an inherited PAC instead of reviving it", async () => {
+  const env = makeEnv({ levelOfControl: "controlled_by_this_extension", local: { rules: { exitNode: "old-exit", enabled: false } } });
+  await flush();
+  eq(env.log.set, [], "the old kill switch is not reinstalled");
+  eq(env.log.clear, ["regular"], "the inherited configuration is handed back");
+});
+
+test("a rejected user stop cannot clear a later failure's kill switch", async () => {
+  const env = makeFirefoxEnv();
+  await flush();
+  env.status(EXIT_RUNNING);
+  env.popup("down");
+  vm.runInContext("onHostMessage({ event: 'error', error: 'stop failed' })", env.ctx);
+  env.status({ state: "NeedsLogin", proxyPort: 64378 });
+  eq(env.resolve("https://github.com/")[0].host, "0.0.0.1", "a later login failure remains fail closed");
+});
+
+test("Chromium keeps exit intent across intermediate recovery statuses", async () => {
+  const env = makeEnv();
+  await flush();
+  env.status(EXIT_RUNNING);
+  await flush();
+  env.disconnect();
+  await flush();
+  env.runNextTimer();
+  env.status({ state: "NoState", proxyPort: 2222 });
+  env.status({ state: "Starting", proxyPort: 2222 });
+  await flush();
+  const rules = env.log.localSet.filter((v) => v.rules).pop().rules;
+  eq(rules.exitNode, EXIT_RUNNING.exitNode, "saved exit intent survives recovery");
+  const find = vm.runInNewContext(env.log.lastPac + "\nFindProxyForURL", {});
+  eq(find("https://github.com/", "github.com"), "PROXY 0.0.0.1:1", "public browsing remains blocked");
+});
+
+test("a failure to build a parked PAC never clears the existing proxy", async () => {
+  const env = makeEnv();
+  await flush();
+  env.status(EXIT_RUNNING);
+  await flush();
+  vm.runInContext("tailtabBuildPac = function () { throw new Error('test failure'); }", env.ctx);
+  env.disconnect();
+  await flush();
+  eq(env.log.clear, [], "parking failure does not open direct traffic");
+  if (!vm.runInContext("proxyProblem", env.ctx)) throw new Error("parking failure was not reported");
 });
 
 test("a parked configuration does not fight a policy", async () => {

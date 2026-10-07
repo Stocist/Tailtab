@@ -15,7 +15,7 @@ The UUID is generated once by the extension and kept in its `storage.local`. It 
 
 ## The proxy
 
-`internal/proxy` serves HTTP and SOCKS5 on one loopback listener, split by the first byte of each connection. Both dial through the node, by hostname, so MagicDNS resolution happens inside `tsnet` and never touches the machine's resolver for tailnet names.
+`internal/proxy` serves HTTP and SOCKS5 on one loopback listener, split by the first byte of each connection. Both dial through the node, by hostname, so known MagicDNS names resolve inside `tsnet`. Unresolved names can still fall back to the machine's resolver; this remaining gap is described in [security.md](security.md#known-gaps).
 
 Both protocols require the credential described in [security.md](security.md), and both run every destination through the same guard before dialling: tailnet names and addresses only, or, while an exit node is carrying traffic, anything that is not private address space.
 
@@ -24,7 +24,7 @@ Both protocols require the credential described in [security.md](security.md), a
 One source tree serves both browsers; `scripts/build.sh` copies it into `extension/dist/chromium` and `extension/dist/firefox` with the matching manifest and stamps a build id into the files.
 
 - **Chromium (Edge)** gets a PAC script through `chrome.proxy.settings`. The PAC says `PROXY 127.0.0.1:<port>` for tailnet destinations and `DIRECT` for everything else. Chromium cannot authenticate SOCKS5, so the proxy is reached over HTTP and the 407 challenge is answered from `webRequest.onAuthRequired`.
-- **Firefox (Zen)** decides per request in `proxy.onRequest`, returning a SOCKS5 proxy with `proxyDNS: true` and the credential inline, or `direct`.
+- **Firefox (Zen)** decides per request in `proxy.onRequest`, returning a SOCKS5 proxy with `proxyDNS: true` and the credential inline, followed by a terminating `null` to prevent fallback to browser-configured proxies, or `direct` for destinations outside the routing rules.
 
 **Subnet routes.** The node accepts routes advertised by peers (`RouteAll`), and the status event carries every approved primary route as a CIDR. Both rules treat an address inside one as a tailnet destination: in the split tunnel it is proxied instead of going direct, and in exit mode it keeps going through the tailnet rather than being refused as private address space, which is what `tailscaled` does too. The PAC embeds the list, Firefox reads it per request, and the host's guard applies the same test before dialling. Routes match addresses only; a LAN name such as `nas.lan` reaches the tailnet only if the tailnet's DNS resolves it, which the browser cannot know in advance. Not every approved route is honoured: anything broader than /8 (IPv4) or /16 (IPv6), and anything overlapping loopback, link-local, multicast or the unspecified address, is dropped by the node and ignored by both rules, so a hostile route cannot turn the proxy on the user's own machine.
 
@@ -38,6 +38,10 @@ Chromium may stop the extension's service worker at any time, and it keeps the e
 - A proxy challenge that arrives before the new host has answered waits for it instead of declining; a challenge from a port this worker does not own is refused, and cancelled outright if it identifies itself as a Tailtab host, so no password dialog appears.
 - A one-minute alarm reconnects a dead host even if the worker was asleep and lost its retry timer.
 
-When the host dies, the proxy setting is parked the same way rather than left pointing at a dead port, so tailnet requests fail at once instead of hanging and no tailnet name goes to the public resolver; ordinary browsing is unaffected because the PAC only ever routes tailnet hosts. Only a disconnect the user asked for clears the setting. While an exit node is selected the PAC has no direct fallback, which makes a dead host a kill switch until the extension reconnects.
+The extension keeps routing intent separately from live host status: the last confirmed tailnet suffix, subnet routes, exit-node selection, and whether routing was explicitly disabled. Only a **Running** status replaces those routing facts; empty recovery statuses cannot erase them. The durable snapshot contains no proxy port or credential, and takes precedence over incomplete session status at startup.
+
+When the host dies, Chromium parks the proxy setting the same way rather than leaving it on a dead port. Firefox/Zen waits for the saved rules when its event page starts and routes matching requests to the unreachable parked target until the host reports **Running**. Both keep tailnet names and routed subnet addresses off the direct connection; ordinary public browsing in split mode is unaffected. A host-confirmed user disconnect or logout disables routing, and that disabled intent is remembered across worker restarts. While an exit node is selected, public proxy traffic remains blocked too.
+
+The host publishes a saved exit-node selection as inactive before reporting **Running**, even if the peer is absent. Until the active account can be identified, or while an account change is in flight, it reports **Starting** instead. Restoration only applies a node offered by the active tailnet, retries after failure, and is serialized with explicit selections and account changes so a delayed restore cannot undo **None**.
 
 Every build stamps an id into the worker and the popup. When they differ, which happens after a rebuild until the extension is reloaded, the popup says so instead of silently sending commands the worker does not know.

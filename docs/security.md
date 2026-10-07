@@ -35,9 +35,11 @@ The login URL comes from the coordination server. The host drops one that is not
 
 `tsnet` uploads its logs to `log.tailscale.com` and there is no supported way to turn that off: the uploader is built unconditionally and neither documented off-switch applies to `tsnet`. Tailtab does not work around it. The host's own logging goes to stderr and never includes the proxy credential.
 
-## Windows without a host
+## While the host is unavailable
 
-While the browser's worker has no host, after a crash or at worker start, the proxy setting is parked on a dead port rather than cleared, so a tailnet name is never resolved by the public resolver in that window. Only a disconnect the user asks for clears the setting.
+After a crash or at worker start, the extension retains the last confirmed routing rules rather than replacing them with empty host status. Chromium parks its mandatory PAC on an unreachable address; Firefox/Zen waits for the saved rules at event-page startup and returns an unreachable SOCKS proxy with a terminating `null`, preventing fallback to a browser-configured proxy. Tailnet names and routed subnet addresses stay off the direct connection, and a selected exit node keeps public proxy traffic blocked as well.
+
+No old proxy port or token is restored. The saved exit-node intent remains selected-but-inactive while the host restores preferences, including when the peer has disappeared entirely. Only a host-confirmed, explicit disconnect or logout disables the retained routing rules. This covers traffic handled by the browser's proxy API, not WebRTC or other non-proxied traffic.
 
 ## Known gaps
 

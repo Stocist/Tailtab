@@ -226,7 +226,7 @@ function renderExitNodes(msg, st, running) {
   const row = el("exitrow");
   const select = el("exitnode");
   const nodes = Array.isArray(st.exitNodes) ? st.exitNodes : [];
-  row.hidden = !running || nodes.length === 0;
+  row.hidden = !running || (nodes.length === 0 && !st.exitNode);
   if (row.hidden) return;
 
   select.textContent = "";
@@ -234,6 +234,15 @@ function renderExitNodes(msg, st, running) {
   none.value = "";
   none.textContent = "None";
   select.appendChild(none);
+  // A saved selection can outlive its peer. Keep it visible and offer None
+  // even when no exit nodes remain, so the user can release the kill switch.
+  if (st.exitNode && !nodes.some((node) => node.id === st.exitNode)) {
+    const missing = document.createElement("option");
+    missing.value = st.exitNode;
+    missing.textContent = "Selected exit node (unavailable)";
+    missing.disabled = true;
+    select.appendChild(missing);
+  }
 
   // Providers like Mullvad name their nodes "cz-prg-wg-001", so group by
   // country and label by city. Cities served by several nodes keep the name.

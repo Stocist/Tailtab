@@ -38,6 +38,7 @@ func (b *nodeBackend) Init(profileID, browser, controlURL string) error {
 	st := b.node.Status()
 	p.SetMagicDNSSuffix(st.Tailnet)
 	p.SetExitActive(st.ExitNodeActive)
+	p.SetSubnetRoutes(parseRoutes(st.SubnetRoutes))
 	log.Printf("proxy listening on 127.0.0.1:%d", p.Port())
 	return nil
 }

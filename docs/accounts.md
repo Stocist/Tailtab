@@ -13,9 +13,9 @@ A node that has never completed a login has no accounts yet; the switcher then o
 
 ## What a switch does
 
-Tailscale resets the node's preferences when it switches profiles, and `tsnet` only applies Tailtab's own preferences once, at start. After every switch, and after every logout, Tailtab puts them back before the next login request: the device name and the "want running" flag. Without that, a re-login would register the node under the machine's operating-system hostname.
+Tailscale resets the node's preferences when it switches profiles, and `tsnet` only applies Tailtab's own preferences once, at start. After every switch, and after every logout, Tailtab puts them back before the next login request: the device name, the "want running" flag, and subnet-route acceptance. Without that, a re-login would register the node under the machine's operating-system hostname. Each account's saved exit-node selection is restored on activation too, and remains selected-but-inactive until the node confirms it is carrying traffic.
 
-Everything belonging to the old account is cleared from the status the moment a switch starts: its tailnet, device name, address, peers, exit nodes and any pending login URL. What the new account has arrives from the bus as it comes up.
+Everything belonging to the old account is cleared from the status the moment a switch starts: its tailnet, device name, address, peers, exit nodes and any pending login URL. The host reports **Starting** while the change is in flight, so the browser parks its last confirmed routing rules rather than going direct. What the new account has arrives from the bus as it comes up; its saved exit-node intent is included before **Running** is reported.
 
 ## Removing an account
 

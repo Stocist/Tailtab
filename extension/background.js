@@ -40,10 +40,12 @@ const RECONNECT_MAX_MS = 30000;
 
 let status = { state: "Disconnected", error: "", proxyPort: 0, tailnet: "", warnings: [], exitNode: "", exitNodes: [], exitNodeActive: false, accounts: [], peers: [], subnetRoutes: [] };
 
-// Keep exit routing selected when its node is offline. The host then blocks
-// public traffic instead of leaking it through the local connection.
+// Live status can be empty during recovery. Keep the last confirmed routing
+// intent separately so a crash, login transition, or restart cannot erase it.
+let routing = { tailnet: "", subnetRoutes: [], exitNode: "", enabled: true };
+let routingReady = false;
 function exitMode() {
-  return !!status.exitNode;
+  return !!routing.exitNode;
 }
 let proxyProblem = "";
 // Keep the secret token only in memory: never storage, popup messages, or logs.
@@ -52,8 +54,8 @@ let proxyToken = "";
 
 let profileID = null;
 let nativePort = null;
-// Only an explicit stop or logout may clear routing instead of parking it.
-let userStopped = false;
+// Only a matching, host-confirmed stop/logout may disable retained routing.
+let pendingStopState = "";
 let initSent = false;
 let reconnectDelay = RECONNECT_MIN_MS;
 let reconnectTimer = null;
@@ -68,9 +70,11 @@ const HEARTBEAT_MINUTES = 1;
 // Register immediately so Gecko can wake the event page for a request.
 if (USE_ON_REQUEST) {
   api.proxy.onRequest.addListener(
-    (info) => {
-      const port = status.proxyPort;
-      if (!port) return { type: "direct" };
+    function routeRequest(info) {
+      // Firefox accepts a Promise: wait for the saved rules before deciding a
+      // request that wakes a fresh event page, especially in exit mode.
+      if (!routingReady) return proxySettled.then(() => routeRequest(info));
+      if (!routing.enabled) return { type: "direct" };
       let host = "";
       try {
         host = new URL(info.url).hostname;
@@ -78,17 +82,24 @@ if (USE_ON_REQUEST) {
         return { type: "direct" };
       }
       const proxied = exitMode()
-        ? tailtabExitModeProxies(host, status.subnetRoutes)
-        : tailtabIsTailnetHost(host, status.tailnet, status.subnetRoutes);
+        ? tailtabExitModeProxies(host, routing.subnetRoutes)
+        : tailtabIsTailnetHost(host, routing.tailnet, routing.subnetRoutes);
       if (!proxied) return { type: "direct" };
-      // proxyDNS resolves MagicDNS inside the node. Without a token, fail at the
-      // proxy rather than leaking the tailnet name to public DNS.
-      const via = { type: "socks", host: "127.0.0.1", port: port, proxyDNS: true };
-      if (proxyToken) {
+      const running = status.state === "Running" && !!status.proxyPort;
+      // Never reuse a dead port or send a live credential to the parked target.
+      // proxyDNS also keeps tailnet names away from the public resolver.
+      const via = {
+        type: "socks",
+        host: running ? "127.0.0.1" : PARKED_HOST,
+        port: running ? status.proxyPort : PARKED_PORT,
+        proxyDNS: true,
+      };
+      if (running && proxyToken) {
         via.username = PROXY_USER;
         via.password = proxyToken;
       }
-      return via;
+      // A terminating null prevents fallback to the browser's default proxy.
+      return [via, null];
     },
     { urls: ["<all_urls>"] }
   );
@@ -181,7 +192,7 @@ async function applyProxy() {
   // Report PAC build failures rather than claiming traffic is routed.
   let pac;
   try {
-    pac = tailtabBuildPac(port, status.tailnet, exitMode(), status.subnetRoutes);
+    pac = tailtabBuildPac(port, routing.tailnet, exitMode(), routing.subnetRoutes);
   } catch (e) {
     proxyProblem = "tailtab could not build a proxy script, so tailnet traffic is not routed: " + e.message;
     pushToPopups();
@@ -234,9 +245,11 @@ async function parkProxy() {
   if (control === "controlled_by_policy" || control === "controlled_by_other_extensions") return;
   let pac;
   try {
-    pac = tailtabBuildPac(PARKED_PORT, status.tailnet, exitMode(), status.subnetRoutes, PARKED_HOST);
+    pac = tailtabBuildPac(PARKED_PORT, routing.tailnet, exitMode(), routing.subnetRoutes, PARKED_HOST);
   } catch (e) {
-    await clearProxy();
+    // Keep the existing mandatory PAC rather than opening direct traffic.
+    proxyProblem = "tailtab could not park its proxy configuration: " + e.message;
+    pushToPopups();
     return;
   }
   const failure = await new Promise((resolve) =>
@@ -254,33 +267,39 @@ async function parkProxy() {
 // Chromium persists PAC settings across worker restarts, but the native host
 // does not survive. Park any inherited PAC until the new host is Running.
 async function dropStaleProxy() {
-  if (USE_ON_REQUEST) return;
-  const control = await new Promise((resolve) =>
-    chrome.proxy.settings.get({}, (v) => resolve(v && v.levelOfControl))
-  );
-  if (control !== "controlled_by_this_extension") return;
-  console.warn("tailtab: parking the proxy settings left by an earlier worker");
-  // Preserve only routing facts so custom names stay out of public DNS and an
-  // existing exit-mode kill switch remains active.
+  const inherited = routing;
+  if (!USE_ON_REQUEST) {
+    const control = await new Promise((resolve) =>
+      chrome.proxy.settings.get({}, (v) => resolve(v && v.levelOfControl))
+    );
+    if (control !== "controlled_by_this_extension") return;
+    console.warn("tailtab: parking the proxy settings left by an earlier worker");
+  }
+  // Prefer the durable routing snapshot: session status may already describe
+  // a disconnected host and have none of the rules needed to fail closed.
   try {
-    let st = null;
-    const saved = await api.storage.session.get("status");
-    if (saved && saved.status && typeof saved.status === "object") st = saved.status;
-    if (!st) {
-      // Browser restarts erase session storage, so use the local routing snapshot.
-      const local = await api.storage.local.get("rules");
-      if (local && local.rules && typeof local.rules === "object") st = local.rules;
+    const local = await api.storage.local.get("rules");
+    let st = local && local.rules;
+    if (!st || typeof st !== "object") {
+      const saved = api.storage.session && await api.storage.session.get("status");
+      st = saved && saved.status;
     }
-    if (st && typeof st === "object") {
-      status = Object.assign({}, status, {
+    // A fast host or confirmed user stop must win over an older snapshot.
+    if (st && typeof st === "object" && routing === inherited) {
+      routing = {
         tailnet: typeof st.tailnet === "string" ? st.tailnet : "",
         subnetRoutes: Array.isArray(st.subnetRoutes) ? st.subnetRoutes : [],
         exitNode: typeof st.exitNode === "string" ? st.exitNode : "",
-      });
+        enabled: st.enabled !== false,
+      };
+      if (status.state === "Disconnected") {
+        status = Object.assign({}, status, { tailnet: routing.tailnet, subnetRoutes: routing.subnetRoutes, exitNode: routing.exitNode });
+      }
     }
   } catch (e) {
   }
-  await parkProxy();
+  if (routing.enabled) await parkProxy();
+  else await clearProxy();
 }
 
 // Browsers report a host that is absent, or that refuses this copy, only as text.
@@ -305,6 +324,7 @@ function connect() {
     const err = api.runtime.lastError;
     nativePort = null;
     initSent = false;
+    pendingStopState = ""; // A replacement host cannot confirm a lost command.
     const why = err && err.message ? err.message : "The tailtab host stopped.";
     hostProblem = hostProblemFrom(why);
     // Never offer a dead host's credential to whatever takes its port next.
@@ -377,6 +397,8 @@ function onHostMessage(msg) {
   reconnectDelay = RECONNECT_MIN_MS;
   hostProblem = "";
   if (msg.event === "error") {
+    // A rejected stop is not permission to clear a later failure's routing.
+    pendingStopState = "";
     status = Object.assign({}, status, { error: msg.error || "unknown error" });
     pushToPopups();
     return;
@@ -423,7 +445,9 @@ function setStatus(next) {
 
   const wasRunning = previous.state === "Running";
   const isRunning = next.state === "Running";
+  const stoppedByUser = pendingStopState && next.state === pendingStopState;
   if (isRunning) {
+    routing = { tailnet: next.tailnet || "", subnetRoutes: next.subnetRoutes || [], exitNode: next.exitNode || "", enabled: true };
     // Rewrite whenever an embedded PAC input changes.
     if (
       !wasRunning ||
@@ -434,13 +458,15 @@ function setStatus(next) {
     ) {
       applyProxy();
     }
+  } else if (stoppedByUser) {
+    // Only host-confirmed, explicit stops disable the retained rules.
+    routing = Object.assign({}, routing, { enabled: false });
+    clearProxy();
   } else if (wasRunning) {
-    // Explicit stops clear routing; failures park it to prevent DNS leaks.
-    if (userStopped && (next.state === "Stopped" || next.state === "NeedsLogin")) clearProxy();
-    else parkProxy();
+    parkProxy();
   }
-  if (next.state === "Running") userStopped = false;
-  saveRulesSnapshot(next);
+  if (stoppedByUser) pendingStopState = "";
+  saveRulesSnapshot();
   pushToPopups();
 }
 
@@ -458,16 +484,17 @@ api.runtime.onConnect.addListener((port) => {
     if (!msg || !msg.cmd) return;
     switch (msg.cmd) {
       case "up":
+        pendingStopState = "";
         send("up");
         break;
       case "down":
         // Wait for host confirmation so a failed command cannot clear routing.
-        userStopped = true;
-        send("down");
+        pendingStopState = "Stopped";
+        if (!send("down")) pendingStopState = "";
         break;
       case "logout":
-        userStopped = true;
-        send("logout");
+        pendingStopState = "NeedsLogin";
+        if (!send("logout")) pendingStopState = "";
         break;
       case "exitnode":
         send("exitnode", { id: typeof msg.id === "string" ? msg.id : "" });
@@ -535,9 +562,12 @@ function pushToPopups() {
 
 // Persist routing facts, never the token, so a post-restart stale PAC can be
 // parked without leaking custom names or disabling exit mode.
-function saveRulesSnapshot(st) {
+function saveRulesSnapshot() {
+  // Startup may still be reading the previous snapshot. Do not overwrite it
+  // with empty NoState/Starting data before those rules have been recovered.
+  if (!routingReady) return;
   try {
-    api.storage.local.set({ rules: { tailnet: st.tailnet || "", subnetRoutes: Array.isArray(st.subnetRoutes) ? st.subnetRoutes : [], exitNode: st.exitNode || "" } });
+    api.storage.local.set({ rules: routing });
   } catch (e) {
   }
 }
@@ -559,7 +589,10 @@ async function loadProfileID() {
 }
 
 // Settle inherited proxy state before accepting a fresh host PAC.
-proxySettled = dropStaleProxy().catch(() => {});
+proxySettled = dropStaleProxy().catch(() => {}).then(() => {
+  routingReady = true;
+  saveRulesSnapshot();
+});
 
 // Chromium keeps the service worker alive while this native port is open.
 connect();
@@ -577,17 +610,7 @@ if (api.alarms) {
   });
 }
 
-Promise.all([loadProfileID(), loadControlURL()]).then(([id]) => {
+Promise.all([loadProfileID(), loadControlURL(), proxySettled]).then(([id]) => {
   profileID = id;
   sendInit();
-  // A restarted worker may still have session status from its previous life.
-  if (api.storage && api.storage.session) {
-    api.storage.session.get("status").then((v) => {
-      if (!v) return;
-      if (v.status && !status.proxyPort) {
-        status = Object.assign({}, status, { tailnet: v.status.tailnet || status.tailnet });
-        pushToPopups();
-      }
-    }).catch(() => {});
-  }
 });
