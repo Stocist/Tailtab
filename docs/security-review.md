@@ -96,6 +96,15 @@ All three findings were reproduced with failing permanent regressions before fix
 - On macOS/Linux, optional Chrome-family registration probes the profile root, not the `NativeMessagingHosts` leaf. Existing profiles without prior native hosts now receive manifests; absent browsers are still skipped, invalid paths report errors, and XDG configuration roots are covered.
 - IPv4-mapped literals are unmapped before the real Tailscale planner sees them. The original guard still rejects local/private/zoned inputs, ports are preserved, and both TCP/UDP plus ordinary IPv6 paths are tested without making network connections.
 
+## Follow-up: the parked address left the machine on Linux
+
+Found by a read-only review of the extension and reproduced before fixing:
+
+- Parked rules pointed at `0.0.0.1`, on the assumption that it fails at once everywhere. On macOS it does. Linux (kernel 5.3 and later) treats `0.0.0.0/8` as ordinary addresses and sends the connection to the default gateway. In a test with two Linux containers, a gateway that claimed `0.0.0.1` accepted the connection and received the request, including the tailnet host name. With an exit node selected, parking covers all browsing, so this weakened the kill switch against whoever runs the local network.
+- Parked rules now point at a multicast address, `224.0.0.1`. A TCP connection to a multicast address is refused by the operating system itself before anything is sent, and nothing can listen for one. Measured: Linux answers `ENETUNREACH` and macOS `EAFNOSUPPORT`, both at once, with and without a default gateway.
+- A permanent regression test checks that the parked address is a multicast address and makes a real connection attempt on the machine running the tests, which CI does on Linux, macOS and Windows.
+- Chromium 159 on macOS was run against a PAC that names the new address: requests fail with a proxy error on every attempt and never fall back to a direct connection. Firefox and Zen were not run. Their proxy code accepts any non-empty host string and treats every immediate connection failure to a SOCKS proxy the same way.
+
 ## Remaining release gates
 
 - Connection fallback outside Tailscale and bare public-suffix routing are blocked. Unknown-name resolution can still consult system DNS, and the configured coordination server remains a trust boundary; see [security.md](security.md#known-gaps).

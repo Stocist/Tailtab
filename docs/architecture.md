@@ -44,7 +44,7 @@ The popup port follows one session. Its commands go to that session's host, and 
 
 Chromium may stop the extension's service worker at any time, and it keeps the extension's proxy setting across worker restarts and extension reloads while the host process does not survive either. Three rules keep that honest:
 
-- A starting worker *parks* any proxy setting it finds: the same rules, pointed at a port nothing listens on. Whatever the old setting pointed at belongs to an earlier life, but clearing it would send tailnet names to the public resolver until the new host is up; parked, they fail at once instead. The real setting is installed again once the new host is running.
+- A starting worker *parks* any proxy setting it finds: the same rules, pointed at an address that no system will open a TCP connection to (a multicast address, which the operating system refuses before anything is sent). Whatever the old setting pointed at belongs to an earlier life, but clearing it would send tailnet names to the public resolver until the new host is up; parked, they fail at once instead. The real setting is installed again once the new host is running.
 - A proxy challenge that arrives before the new host has answered waits for it instead of declining; a challenge from a port this worker does not own is refused, and cancelled outright if it identifies itself as a Tailtab host, so no password dialog appears.
 - A one-minute alarm reconnects a dead host even if the worker was asleep and lost its retry timer. For a live initialized host, it requests a bounded LocalAPI refresh so transient profile/state-read failures can recover without waiting for another bus event.
 

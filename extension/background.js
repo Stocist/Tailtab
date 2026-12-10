@@ -299,7 +299,7 @@ async function configureProxy(parked) {
   let pac;
   try {
     pac = parked && main.routingStorageFailed
-      ? 'function FindProxyForURL(url, host) { return "PROXY 0.0.0.1:1"; }'
+      ? 'function FindProxyForURL(url, host) { return "PROXY ' + PARKED_HOST + ":" + PARKED_PORT + '"; }'
       : tailtabBuildPac(parked ? PARKED_PORT : main.status.proxyPort, main.routing.tailnet, exitMode(main), main.routing.subnetRoutes, parked ? PARKED_HOST : undefined);
   } catch (e) {
     // Preserve the existing mandatory PAC on failure; never clear to DIRECT.
@@ -351,9 +351,16 @@ if (!USE_ON_REQUEST && api.proxy.settings.onChange) {
 // When the host disappears unexpectedly, keep the rules but point them at an
 // unreachable address. Tailnet names then cannot leak to public DNS, and exit
 // mode remains a kill switch until the host returns.
-// Use 0.0.0.1 because another process can bind a loopback port, especially on
-// Windows, while this address fails immediately on every platform.
-const PARKED_HOST = "0.0.0.1";
+// The address has to be one that no system will open a TCP connection to:
+// - A loopback port can be taken by another program, especially on Windows.
+// - An ordinary address leaves the machine.
+// - 0.0.0.1, used here before, fails at once on macOS but is routed to the
+//   default gateway by Linux (kernel 5.3 and later treat 0.0.0.0/8 as ordinary
+//   addresses). Whoever runs that gateway could answer as the proxy and read
+//   the request.
+// TCP to a multicast address is refused by the system itself before anything
+// is sent (RFC 1122 4.2.3.10), and nothing can listen for it.
+const PARKED_HOST = "224.0.0.1";
 const PARKED_PORT = 1;
 // Chromium persists PAC settings across worker restarts, but the native host
 // does not survive. Park any inherited PAC until the new host is Running.
