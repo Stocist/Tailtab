@@ -17,7 +17,7 @@ The UUID is generated once by the extension and kept in its `storage.local`. It 
 
 ## The proxy
 
-`internal/proxy` serves HTTP and SOCKS5 on one loopback listener, split by the first byte of each connection. Both resolve names using Tailscale's `UserDialPlan`, so known MagicDNS names resolve inside `tsnet`. The resolved IP must pass the current guard and have a Tailscale route; only that verified IP reaches the userspace netstack. No OS-connection fallback or second hostname lookup is allowed. TCP retains IPv4/IPv6 fallback. Unknown names can still cause the planner to consult the machine's resolver; this resolver-query limitation is described in [security.md](security.md#known-gaps) and [tailscale-integration.md](tailscale-integration.md).
+`internal/proxy` serves HTTP and SOCKS5 on one loopback listener, split by the first byte of each connection. Both resolve names using Tailscale's `UserDialPlan`, so known MagicDNS names resolve inside `tsnet`. The resolved IP must pass the current guard and have a Tailscale route; only that verified IP reaches the userspace netstack. No OS-connection fallback or second hostname lookup is allowed. TCP retains IPv4/IPv6 fallback. Names MagicDNS does not know go to the tailnet's DNS configuration first, and can still reach the machine's resolver when that configuration has no resolver for them; this resolver-query limitation is described in [security.md](security.md#known-gaps) and [tailscale-integration.md](tailscale-integration.md).
 
 Both protocols require the credential described in [security.md](security.md), and both run every destination through the same guard before dialling: tailnet names and addresses only, or, while an exit node is carrying traffic, anything that is not private address space.
 

@@ -12,8 +12,8 @@
   <a href="https://chromewebstore.google.com/detail/tailtab/imfnmecfhbbgjbfnkdplclbofbkmihdp"><img alt="Chrome Web Store" src="https://img.shields.io/chrome-web-store/v/imfnmecfhbbgjbfnkdplclbofbkmihdp?label=Chrome%20Web%20Store&color=4285f4"></a>
   <a href="https://addons.mozilla.org/firefox/addon/tailtab/"><img alt="Firefox Add-ons" src="https://img.shields.io/amo/v/tailtab?label=Firefox%20Add-ons&color=ff7139"></a>
   <a href="LICENSE"><img alt="License: BSD-3-Clause" src="https://img.shields.io/badge/license-BSD--3--Clause-8085b3"></a>
-  <img alt="Go 1.27" src="https://img.shields.io/badge/go-1.27-00a378">
-  <img alt="tailscale.com v1.102.3" src="https://img.shields.io/badge/tailscale.com-v1.102.3-00a378">
+  <img alt="Go 1.27.4+" src="https://img.shields.io/badge/go-1.27.4%2B-00a378">
+  <img alt="tailscale.com v1.106.4" src="https://img.shields.io/badge/tailscale.com-v1.106.4-00a378">
   <img alt="Platform: macOS · Windows · Edge · Zen" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows%20%C2%B7%20Edge%20%C2%B7%20Zen-595f72">
   <img alt="Status: beta" src="https://img.shields.io/badge/status-beta-ee7b30">
 </p>
@@ -90,7 +90,7 @@ The host binary is not notarised or code-signed yet, so macOS may need a right-c
 
 ## Build from source
 
-You will need Go 1.27, Node 22, and either Microsoft Edge or Zen.
+You will need Go 1.27.4 or newer, Node 22, and either Microsoft Edge or Zen.
 
 ```sh
 git clone https://github.com/Stocist/Tailtab.git && cd Tailtab

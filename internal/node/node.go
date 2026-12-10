@@ -412,10 +412,11 @@ func (n *Node) Start(profileID, browser, controlURL string) error {
 		n.mu.Unlock()
 	}
 
-	// InitialStatus replaces platform-specific NetMap notifications. Initial
+	// InitialStatus seeds the node's own state; since Tailscale 1.106 it carries
+	// no peers for this subscription, so apply reads those from LocalAPI. Initial
 	// health and prefs prevent missing pre-watch state; prefs remain authoritative
-	// when a selected exit node leaves the netmap. NotifyRateLimit is omitted
-	// because Tailscale rejects it when combined with NotifyInitialStatus.
+	// when a selected exit node leaves the netmap. The NetMap and rate-limit bits
+	// are gone upstream and would be rejected.
 	w, err := n.openWatch(ctx)
 	if err != nil {
 		cancel()
@@ -516,7 +517,9 @@ func (n *Node) apply(ctx context.Context, notify ipn.Notify) {
 			n.refreshSequence++
 		}
 		if s := notify.InitialStatus; s != nil {
-			applyIPNStatus(st, s)
+			// No peer map here is not an empty tailnet: exit nodes, peers and
+			// subnet routes come only from the full read below.
+			applyIPNSelf(st, s)
 			n.vetAuthURL(st)
 		}
 		if notify.State != nil {
@@ -694,8 +697,17 @@ func applyPeers(st *Status, s *ipnstate.Status) {
 	st.Peers = peers
 }
 
-// applyIPNStatus avoids platform-specific NetMap notifications.
+// applyIPNStatus applies a complete LocalAPI status, peers included.
 func applyIPNStatus(st *Status, s *ipnstate.Status) {
+	applyIPNSelf(st, s)
+	applyExitNodes(st, s)
+	applyPeers(st, s)
+	applySubnetRoutes(st, s)
+}
+
+// applyIPNSelf applies what every status carries, including the peerless
+// initial status of an IPN bus subscription.
+func applyIPNSelf(st *Status, s *ipnstate.Status) {
 	if s.BackendState != "" {
 		st.State = s.BackendState
 	}
@@ -722,9 +734,6 @@ func applyIPNStatus(st *Status, s *ipnstate.Status) {
 	if len(s.TailscaleIPs) > 0 && st.SelfIP == "" {
 		st.SelfIP = s.TailscaleIPs[0].String()
 	}
-	applyExitNodes(st, s)
-	applyPeers(st, s)
-	applySubnetRoutes(st, s)
 }
 
 // applySubnetRoutes accepts only approved primary routes; default routes belong

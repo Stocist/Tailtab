@@ -451,7 +451,7 @@ func (s *Server) serve(dial DialFunc) error {
 	}()
 	go func() {
 		// Zen supports RFC 1929 credentials; Chromium does not and uses HTTP 407.
-		// The upstream SOCKS comparison is not constant-time; HTTP auth below is.
+		// Both comparisons are constant-time (upstream SOCKS since Tailscale 1.106).
 		ss := &socks5.Server{
 			Logf:     logger.WithPrefix(log.Printf, "socks5: "),
 			Dialer:   s.dial,
@@ -495,6 +495,33 @@ func (c *socksConn) Write(b []byte) (int, error) {
 		_ = c.Conn.SetDeadline(time.Time{})
 	}
 	return c.Conn.Write(b)
+}
+
+// halfCloser is what Tailscale's SOCKS relay looks for on both ends of a tunnel.
+type halfCloser interface {
+	CloseRead() error
+	CloseWrite() error
+}
+
+// CloseWrite forwards the server's EOF to the browser. Since Tailscale 1.106
+// the relay waits for both directions and signals the end of one by
+// half-closing its destination; a wrapper that hid this would leave the
+// browser waiting forever on a response that ends when the server closes.
+// Without half-close support underneath, close outright, as the relay did
+// before 1.106.
+func (c *socksConn) CloseWrite() error {
+	if hc, ok := c.Conn.(halfCloser); ok {
+		return hc.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+// CloseRead completes the half-close interface the relay requires.
+func (c *socksConn) CloseRead() error {
+	if hc, ok := c.Conn.(halfCloser); ok {
+		return hc.CloseRead()
+	}
+	return nil
 }
 
 // Port returns the bound TCP port.

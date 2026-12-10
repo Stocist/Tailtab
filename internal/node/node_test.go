@@ -1270,3 +1270,38 @@ func TestLoginIsRequestedWhenARefreshBringsNeedsLogin(t *testing.T) {
 		t.Errorf("%d login requests after the state notification, want still 1", *logins)
 	}
 }
+
+// Since Tailscale 1.106 the initial status of a bus subscription carries peers
+// only for peer-delta subscribers. Its missing peer map must not be published
+// as a tailnet without exit nodes, peers or subnet routes.
+func TestAPeerlessInitialStatusKeepsWhatTheFullReadLearned(t *testing.T) {
+	n, _, seen := newTestNode(t)
+	ctx := context.Background()
+	router := exitPeer("n1", "router", true, true)
+	routes := []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16")}
+	router.PrimaryRoutes = new(views.SliceOf(routes))
+	full := &ipnstate.Status{
+		BackendState: "Running",
+		Peer:         map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): router},
+	}
+	n.readStatus = func(context.Context) (*ipnstate.Status, error) { return full, nil }
+	n.RefreshStatus()
+	before := n.Status()
+	if len(before.ExitNodes) != 1 || len(before.Peers) != 1 || !slices.Equal(before.SubnetRoutes, []string{"10.42.0.0/16"}) {
+		t.Fatalf("the full read did not populate the status: %+v", before)
+	}
+
+	// The full read fails this time, so only the initial status applies.
+	n.readStatus = func(context.Context) (*ipnstate.Status, error) { return nil, context.DeadlineExceeded }
+	*seen = nil
+	n.apply(ctx, ipn.Notify{InitialStatus: &ipnstate.Status{BackendState: "Running"}})
+	after := n.Status()
+	if len(after.ExitNodes) != 1 || len(after.Peers) != 1 || !slices.Equal(after.SubnetRoutes, []string{"10.42.0.0/16"}) {
+		t.Errorf("a peerless initial status erased peer-derived state: %+v", after)
+	}
+	for _, st := range *seen {
+		if len(st.SubnetRoutes) == 0 || len(st.ExitNodes) == 0 {
+			t.Errorf("a status without routes or exit nodes was published: %+v", st)
+		}
+	}
+}

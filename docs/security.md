@@ -5,7 +5,7 @@
 The proxy listens on loopback, where every program on the machine can reach it. It therefore requires a credential: the username `tailtab` and a token of 32 random bytes that the host generates at startup and sends to the extension in every status event. Without it, any local process could open the port and browse the tailnet as this browser profile.
 
 - **HTTP** (Edge, and anything using the listener as an HTTP proxy): the request must carry `Proxy-Authorization: Basic base64("tailtab:<token>")`, on CONNECT and on plain requests both. Anything else gets `407 Proxy Authentication Required`, before any destination check, so the 407 is not an oracle for the guard. Credentials are compared in constant time. The header is stripped before a request is forwarded.
-- **SOCKS5** (Zen): username and password in the RFC 1929 handshake. A client that offers "no authentication" is refused. The handshake has a 30-second deadline. Tailscale's `socks5` package compares the password with a plain string comparison, which is an upstream property.
+- **SOCKS5** (Zen): username and password in the RFC 1929 handshake. A client that offers "no authentication" is refused. The handshake has a 30-second deadline. Credentials are compared in constant time here too, by Tailscale's `socks5` package since 1.106.
 
 The token changes every time the host process starts. The extension keeps it in memory and nowhere else, not `storage.local`, not `storage.session`, not the popup, not a log line, and drops it the moment the host disconnects. A restarted worker always meets a new host with a new port and a new token.
 
@@ -55,6 +55,6 @@ The local pre-release review and its reproducible checks are recorded in [securi
 
 ## Known gaps
 
-- Tailscale's route planner may consult the system resolver for a name not known to MagicDNS. Connection fallback outside Tailscale is blocked, but that does not eliminate resolver-query leakage; see [tailscale-integration.md](tailscale-integration.md).
+- Tailscale's route planner resolves a name not known to MagicDNS through the tailnet's DNS configuration first, and falls back to the system resolver when that configuration has no resolver for it. Connection fallback outside Tailscale is blocked, but that does not eliminate resolver-query leakage; see [tailscale-integration.md](tailscale-integration.md).
 - Public-suffix control values such as `co.uk` are rejected by the host before browser rules are published. The configured coordination server remains a trust boundary: suffix filtering does not protect against arbitrary malicious peer/route data from that server.
 - Deleting an account is not offered: Tailscale's `DeleteProfile` reports success for an id that does not exist, so the UI could not tell a no-op from a deletion.
