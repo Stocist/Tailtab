@@ -1,6 +1,6 @@
 # Accounts
 
-A Tailtab node can hold several Tailscale accounts and switch between them without logging in again. This is Tailscale's own *login profiles* feature, exposed in the popup: each account keeps its own node key, its own tailnet and its own state, all inside the one state directory for the browser profile.
+A Tailtab node can hold several Tailscale accounts and switch between them without logging in again. To use two accounts at the same time in one window, give a [container](containers.md) its own node instead. This is Tailscale's own *login profiles* feature, exposed in the popup: each account keeps its own node key, its own tailnet and its own state, all inside the one state directory for the browser profile.
 
 ## In the popup
 

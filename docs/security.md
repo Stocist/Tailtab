@@ -9,6 +9,8 @@ The proxy listens on loopback, where every program on the machine can reach it. 
 
 The token changes every time the host process starts. The extension keeps it in memory and nowhere else, not `storage.local`, not `storage.session`, not the popup, not a log line, and drops it the moment the host disconnects. A restarted worker always meets a new host with a new port and a new token.
 
+Each container node has its own host, port and token, held the same way. A request gets the token of the node its container belongs to and no other.
+
 This protects the loopback proxy from unauthenticated callers; it is not an OS sandbox. A program that can read this user's Tailscale state/key files or execute the host against that state is outside this protection. Browser-profile separation does not isolate mutually untrusted programs running as the same OS user.
 
 To check by hand while a browser is connected, take the port from the popup:
@@ -27,6 +29,7 @@ While an exit node is selected *and online*, the guard flips to allow any public
 ## Extension permissions
 
 - `nativeMessaging`, `proxy`, `storage`, `alarms`: the host, the proxy configuration, the profile ID, and the reconnect heartbeat.
+- On Firefox/Zen only: `cookies`, for [container nodes](containers.md). It is what lets the extension see which container a tab is in and open a login page in that container. Tailtab does not read, write or list any cookie. It does not ask for `contextualIdentities`: that permission switches container tabs on, and locks the setting, in every browser the extension is installed in.
 - On Edge only: `webRequest`, `webRequestAuthProvider` and `host_permissions: <all_urls>`. `onAuthRequired` is the only way to answer a proxy's 407 in Manifest V3 and needs all three. The listener answers a challenge only when it comes from a proxy at `127.0.0.1` on the port this host is using, returns nothing for every other challenge, and never reads or modifies request content. Zen needs none of this because Firefox passes SOCKS credentials directly.
 
 ## What the popup opens

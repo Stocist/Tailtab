@@ -30,6 +30,8 @@
 
 - **Split tunnel by default.** Only tailnet traffic goes through Tailtab. That includes MagicDNS names, `*.ts.net`, your tailnet's own suffix, the `100.64.0.0/10` / `fd7a:115c:a1e0::/48` ranges, and any subnet a peer routes for the tailnet. Everything else goes out normally, so regular browsing does not depend on Tailtab being connected.
 
+- **One node per container, if you want it.** On Firefox and Zen, a container (a Zen Space's profile) can have a node of its own, so work tabs and personal tabs can sit on different tailnets in one window.
+
 - **Exit nodes per profile.** You can pick an exit node for one browser profile and send that profile's web traffic through it while the rest of the machine carries on normally. If that exit node disappears, Tailtab blocks the traffic instead of silently letting it leak out directly.
 
 - **Multiple Tailscale accounts without constantly logging back in.** Add another account, switch tailnets from the header, and each one keeps its own node key and state.
@@ -153,6 +155,9 @@ That is basically the idea.
 - **Accounts** ([docs/accounts.md](docs/accounts.md))  
   The header doubles as the account switcher. *Add account…* starts a login for another Tailscale account without replacing the current one. Each account keeps its own node key, state and tailnet.
 
+- **Containers** ([docs/containers.md](docs/containers.md))  
+  On Firefox and Zen, the popup follows the tab's container. Give a container its own node and its tabs use that node's account, tailnet and exit node. Every other tab is unchanged.
+
 - **Exit nodes** ([docs/exit-nodes.md](docs/exit-nodes.md))  
   The picker shows the exit nodes available on the current tailnet. Once one is selected, public traffic from that browser profile goes through it while loopback and private ranges stay local.
 
@@ -189,6 +194,7 @@ Tailtab is in beta. I daily drive it on macOS with Edge and Zen.
 - [x] One-step install scripts
 - [x] Firefox host tested
 - [x] Chrome Web Store and Firefox Add-ons listings
+- [ ] A node per container on Firefox and Zen (built, not yet tested in a real browser)
 - [ ] Proper Chrome testing
 - [ ] Edge Add-ons listing
 

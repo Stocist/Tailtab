@@ -32,6 +32,14 @@ One source tree serves both browsers; `scripts/build.sh` copies it into `extensi
 
 `extension/rules.js` is the single source of the routing rules; the PAC is generated from it. The host has the same rules in Go, and `testdata/tailnet-hosts.json` and `testdata/exit-mode-hosts.json` are tables of decisions both implementations are tested against, so they cannot drift apart unnoticed.
 
+## Sessions
+
+The extension runs every node as a *session*: one native port, one host process, one state directory, one proxy port and one credential, with its own status, saved rules, reconnect backoff and warnings. The browser profile has one, the default session, and on Chromium that is the only one.
+
+On Firefox/Zen a container can be given a session of its own ([containers.md](containers.md)). Its record, a profile UUID and a hostname label, is kept in `storage.local` under `sessions`, keyed by the container's `cookieStoreId`, and is written before the host is started. Changes to that list are queued, one writer at a time, so two overlapping changes cannot store an identity other than the one a running node was created with. Its saved rules live under `rules:<cookieStoreId>`. `proxy.onRequest` picks the session from the request's `cookieStoreId` and from nothing else, then applies exactly the rule described above with that session's state. The host is unchanged: each session is an ordinary host started with its own profile UUID, and the label travels in the existing `browser` field.
+
+The popup port follows one session. Its commands go to that session's host, and the status it receives is that session's. Every command names the session the popup was showing, and one that arrives after the view has moved is dropped. The tab-specific toolbar icon is the only other place a container session shows.
+
 ## Restarts and workers
 
 Chromium may stop the extension's service worker at any time, and it keeps the extension's proxy setting across worker restarts and extension reloads while the host process does not survive either. Three rules keep that honest:

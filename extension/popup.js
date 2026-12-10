@@ -24,6 +24,14 @@ let openedLogin = "";
 const MAX_MACHINES = 8;
 const PREVIEW_MACHINES = 3;
 let showAllMachines = false;
+// Gecko containers can each have a node of their own. The popup follows the
+// active tab's container; viewedSession is what the background confirmed.
+const CONTAINER_STORE = /^firefox-container-[0-9]{1,10}$/;
+let activeStore = "";
+let viewedSession = "";
+let removeArmed = false;
+// One add per click: the button comes back with the next status.
+let adding = false;
 
 const HINTS = {
   NeedsLogin: "Log in to connect this browser profile to a tailnet.",
@@ -58,6 +66,24 @@ const LABELS = {
 
 port.onMessage.addListener(render);
 port.postMessage({ cmd: "status" });
+
+// Every command names the session on screen. The background drops one that
+// arrives after the view moved, instead of applying it to another node.
+function act(msg) {
+  port.postMessage(Object.assign({}, msg, { session: viewedSession }));
+}
+
+if (IS_GECKO && api.tabs && api.tabs.query) {
+  Promise.resolve(api.tabs.query({ active: true, currentWindow: true }))
+    .then((tabs) => {
+      const store = tabs && tabs[0] && tabs[0].cookieStoreId;
+      if (typeof store !== "string" || !CONTAINER_STORE.test(store)) return;
+      activeStore = store;
+      port.postMessage({ cmd: "view", session: store });
+      if (latest) render(latest);
+    })
+    .catch(() => {});
+}
 
 function runningStateLine(msg, st) {
   if (msg.proxyProblem) return "Connected, not routing";
@@ -206,14 +232,14 @@ function switchAccount(account) {
   closeMenu();
   if (account.active) return;
   beginSwitch(account.id);
-  port.postMessage({ cmd: "switch", id: account.id });
+  act({ cmd: "switch", id: account.id });
   if (latest) render(latest);
 }
 
 function addAccount() {
   closeMenu();
   beginSwitch("new");
-  port.postMessage({ cmd: "addaccount" });
+  act({ cmd: "addaccount" });
   if (latest) render(latest);
 }
 
@@ -370,10 +396,29 @@ function peerURL(peer, st) {
   return tailtabIsTailnetHost(host, st.tailnet, []) ? u.href : "";
 }
 
+// A container's node is logged in and browsed from its own container: in any
+// other tab the page would travel through a different node.
+function openTab(url) {
+  const details = { url: url };
+  if (viewedSession) details.cookieStoreId = viewedSession;
+  let created;
+  try {
+    created = api.tabs.create(details);
+  } catch (e) {
+    created = Promise.reject(e);
+  }
+  // A container that was deleted cannot take the tab. Opening it anywhere
+  // else would send it through another node, so say so instead.
+  if (details.cookieStoreId && created && created.then) {
+    created.then(() => window.close(), () => setText("hint", "This node's container is no longer available, so the page was not opened."));
+    return;
+  }
+  window.close();
+}
+
 function openPeer(url) {
   if (!url) return;
-  api.tabs.create({ url: url });
-  window.close();
+  openTab(url);
 }
 
 // Control chooses the login URL; only an https page is opened.
@@ -381,8 +426,7 @@ function openLogin(url) {
   let u;
   try { u = new URL(url); } catch (e) { return; }
   if (u.protocol !== "https:") return;
-  api.tabs.create({ url: u.href });
-  window.close();
+  openTab(u.href);
 }
 
 function copy(text) {
@@ -402,8 +446,73 @@ function copy(text) {
   }
 }
 
+// The picker is offered only where containers exist, and only once there is
+// something to pick or to add.
+function renderSessions(msg) {
+  const sec = el("sessionsec");
+  const sessions = Array.isArray(msg.sessions) ? msg.sessions : [];
+  const canAdd = !!activeStore && !sessions.some((s) => s.key === activeStore);
+  const note = typeof msg.sessionsProblem === "string" ? msg.sessionsProblem : "";
+  sec.hidden = !IS_GECKO || (sessions.length === 0 && !canAdd && !note);
+  if (sec.hidden) return;
+
+  const select = el("session");
+  select.textContent = "";
+  const rest = document.createElement("option");
+  rest.value = "";
+  rest.textContent = "All other tabs";
+  select.appendChild(rest);
+  for (const s of sessions) {
+    const option = document.createElement("option");
+    option.value = s.key;
+    option.textContent = s.name || s.key;
+    select.appendChild(option);
+  }
+  select.value = viewedSession;
+  el("sessionrow").hidden = sessions.length === 0;
+
+  // The browser does not tell an extension a container's name without also
+  // letting it switch containers on for everyone, so the name is typed here.
+  // The button returns once the add has landed or has been reported as failed.
+  if (!canAdd || note) adding = false;
+  el("addrow").hidden = !canAdd;
+  const add = el("addsession");
+  add.hidden = !canAdd;
+  add.disabled = adding;
+  const remove = el("removesession");
+  remove.hidden = !viewedSession;
+  if (!removeArmed) remove.textContent = "Remove this container’s node";
+  el("sessionactions").hidden = add.hidden && remove.hidden;
+
+  // A new node starts without an exit node, and its container stops using this one's at once.
+  const st = msg.status || {};
+  const hint = canAdd && !viewedSession && st.exitNode
+    ? "This container’s tabs will stop using the exit node selected here as soon as it has its own node."
+    : "";
+  el("sessionhint").hidden = !hint;
+  el("sessionhint").textContent = hint;
+
+  const p = el("sessionnote");
+  p.hidden = !note;
+  p.textContent = note;
+}
+
 function render(msg) {
   latest = msg;
+  const session = typeof msg.session === "string" ? msg.session : "";
+  if (session !== viewedSession) {
+    // Intent in flight belongs to the session it was started for.
+    viewedSession = session;
+    awaitingLogin = false;
+    switchingTo = "";
+    openedLogin = "";
+    logoutArmed = false;
+    removeArmed = false;
+    showAllMachines = false;
+    if (switchTimer) { clearTimeout(switchTimer); switchTimer = null; }
+    if (loginTimer) { clearTimeout(loginTimer); loginTimer = null; }
+  }
+  renderSessions(msg);
   const st = msg.status || {};
   const state = st.state || "Unknown";
   const running = state === "Running";
@@ -462,7 +571,7 @@ function render(msg) {
       ? "Keeping the proxy off until the other account is up."
       : awaitingLogin
         ? "Requesting login link…"
-        : HOST_HINTS[hostProblem] || errorLine || HINTS[state] || ""
+        : HOST_HINTS[hostProblem] || errorLine || (viewedSession && state === "NeedsLogin" ? "Log in to connect this container to a tailnet." : HINTS[state]) || ""
   );
 
   const list = el("warnings");
@@ -549,7 +658,7 @@ if (document.addEventListener) {
 el("toggle").addEventListener("click", () => {
   const st = (latest && latest.status) || {};
   if (st.state === "Running") {
-    port.postMessage({ cmd: "down" });
+    act({ cmd: "down" });
     return;
   }
   if (st.authURL) {
@@ -568,7 +677,7 @@ function connect() {
     el("connect").disabled = true;
     el("connect").textContent = "Requesting…";
   }
-  port.postMessage({ cmd: "up" });
+  act({ cmd: "up" });
 }
 
 el("login").addEventListener("click", () => {
@@ -585,15 +694,42 @@ el("connect").addEventListener("click", connect);
 el("settings").addEventListener("click", () => {
   if (api.runtime.openOptionsPage) api.runtime.openOptionsPage();
 });
-el("disconnect").addEventListener("click", () => port.postMessage({ cmd: "down" }));
+el("disconnect").addEventListener("click", () => act({ cmd: "down" }));
 el("selfip").addEventListener("click", () => copy(latest && latest.status && latest.status.selfIP));
 el("search").addEventListener("input", () => {
   if (latest) renderMachines(latest.status || {}, (latest.status || {}).state === "Running");
 });
 
+el("session").addEventListener("change", (e) => {
+  port.postMessage({ cmd: "view", session: e.target.value || "" });
+});
+
+el("addsession").addEventListener("click", () => {
+  if (!activeStore || adding) return;
+  adding = true;
+  el("addsession").disabled = true;
+  port.postMessage({ cmd: "addsession", store: activeStore, name: String(el("sessionname").value || "").trim() });
+});
+
+// Removing logs the node out and forgets it; confirm inline, as for Log out.
+el("removesession").addEventListener("click", () => {
+  if (!viewedSession) return;
+  if (!removeArmed) {
+    removeArmed = true;
+    el("removesession").textContent = "Confirm: log out and remove";
+    setTimeout(() => {
+      removeArmed = false;
+      el("removesession").textContent = "Remove this container’s node";
+    }, 4000);
+    return;
+  }
+  removeArmed = false;
+  act({ cmd: "removesession" });
+});
+
 // Wait for host status before rendering a new exit-node selection.
 el("exitnode").addEventListener("change", (e) => {
-  port.postMessage({ cmd: "exitnode", id: e.target.value || "" });
+  act({ cmd: "exitnode", id: e.target.value || "" });
 });
 
 // Popup dialogs are unreliable across browsers; use inline confirmation before
@@ -609,7 +745,7 @@ el("logout").addEventListener("click", () => {
     return;
   }
   logoutArmed = false;
-  port.postMessage({ cmd: "logout" });
+  act({ cmd: "logout" });
 });
 
 // Gecko omits private-window proxy.onRequest events unless access is enabled.

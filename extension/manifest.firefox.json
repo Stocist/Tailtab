@@ -13,7 +13,7 @@
       }
     }
   },
-  "permissions": ["nativeMessaging", "proxy", "storage", "alarms"],
+  "permissions": ["nativeMessaging", "proxy", "storage", "alarms", "cookies"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "scripts": ["rules.js", "background.js"]

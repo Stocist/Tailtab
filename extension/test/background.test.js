@@ -19,7 +19,7 @@ function pacTarget(value) {
 
 function makeEnv(options) {
   const opts = options || {};
-  const log = { set: [], clear: [], sent: [], sentFull: [], timers: [], connects: 0, localSet: [], sessionSet: [], lastPac: "", alarms: [], icons: [], onRequest: null };
+  const log = { set: [], clear: [], sent: [], sentFull: [], timers: [], connects: 0, localSet: [], localRemoved: [], sessionSet: [], lastPac: "", alarms: [], icons: [], tabIcons: [], ports: [], onRequest: null };
   const mkEvent = () => {
     const fns = [];
     return { addListener: (f) => fns.push(f), _fire: (...a) => fns.forEach((f) => f(...a)) };
@@ -34,13 +34,17 @@ function makeEnv(options) {
       lastError: null,
       connectNative() {
         log.connects++;
-        nativePort = {
+        const port = {
           onMessage: mkEvent(),
           onDisconnect: mkEvent(),
-          postMessage: (m) => { log.sent.push(m.cmd); log.sentFull.push(m); },
-          disconnect() {},
+          sent: [],
+          closed: false,
+          postMessage: (m) => { log.sent.push(m.cmd); log.sentFull.push(m); port.sent.push(m); },
+          disconnect() { port.closed = true; },
         };
-        return nativePort;
+        nativePort = port;
+        log.ports.push(port);
+        return port;
       },
       connect: () => ({ onMessage: mkEvent(), onDisconnect: mkEvent(), postMessage() {} }),
       onConnect: mkEvent(),
@@ -78,7 +82,11 @@ function makeEnv(options) {
           if (key === "rules" && opts.rulesPromise) return opts.rulesPromise;
           return Object.assign({ profileID: "0f8fad5b-d9cb-469f-a165-70867728950e" }, opts.local || {});
         },
-        set: async (v) => { log.localSet.push(v); },
+        set: async (v) => {
+          if (opts.localSet) await opts.localSet(v);
+          log.localSet.push(v);
+        },
+        remove: async (k) => { log.localRemoved.push(k); },
       },
       session: {
         get: async () => (opts.session || {}),
@@ -86,7 +94,13 @@ function makeEnv(options) {
       },
     },
     tabs: { create() {} },
-    action: { setIcon: (d) => { log.icons.push(d.path && d.path[16]); } },
+    action: {
+      setIcon: (d) => {
+        // Tab-specific icons belong to container sessions; keep the toolbar's own history apart.
+        if (d.tabId !== undefined) log.tabIcons.push({ tabId: d.tabId, icon: d.path ? d.path[16] : null });
+        else log.icons.push(d.path && d.path[16]);
+      },
+    },
     alarms: { create: (name, info) => { log.alarms.push({ name: name, info: info }); }, onAlarm: mkEvent() },
     webRequest: {
       onAuthRequired: {
@@ -99,6 +113,8 @@ function makeEnv(options) {
 
   if (opts.firefox) {
     chrome.proxy = { onRequest: { addListener: (fn) => { log.onRequest = fn; } } };
+    chrome.tabs.query = async (q) => (opts.tabs || []).filter((t) => !q.cookieStoreId || t.cookieStoreId === q.cookieStoreId);
+    chrome.tabs.onUpdated = mkEvent();
     delete chrome.webRequest;
     delete chrome.runtime.connect;
   }
@@ -123,10 +139,12 @@ function makeEnv(options) {
     log: log,
     popupMessages: popupMessages,
     ...(opts.firefox ? {
-      resolve(url) {
+      // store is the tab's cookieStoreId; omitted, the request has no container.
+      resolve(url, store) {
         if (!log.onRequest) throw new Error("no proxy.onRequest listener was registered");
-        return log.onRequest({ url: url });
+        return log.onRequest(store ? { url: url, cookieStoreId: store } : { url: url });
       },
+      tabUpdated(tab) { chrome.tabs.onUpdated._fire(tab.id, { status: "complete" }, tab); },
     } : {}),
     // sender defaults to the popup page; pass null or another sender for a stranger.
     openPopup(sender) {
@@ -147,6 +165,20 @@ function makeEnv(options) {
       ));
     },
     disconnect() { nativePort.onDisconnect._fire(); },
+    // The nth host this worker started, in order: 0 is the default session's.
+    host(n) {
+      const port = log.ports[n];
+      if (!port) throw new Error("no native host number " + n + " was started");
+      return {
+        sent: port.sent,
+        cmds: () => port.sent.map((m) => m.cmd),
+        closed: () => port.closed,
+        status(fields) {
+          port.onMessage._fire(Object.assign({ event: "status", state: "", proxyPort: 0, tailnet: "" }, fields));
+        },
+        drop() { port.onDisconnect._fire(); },
+      };
+    },
     popup(cmd) {
       const port = this.openPopup();
       port.onMessage._fire(typeof cmd === "string" ? { cmd: cmd } : cmd);
@@ -260,7 +292,7 @@ test("proxy settings owned by policy are left alone", async () => {
   env.status(RUNNING);
   await flush();
   eq(env.log.set, [], "no attempt to take a setting owned by policy");
-  const problem = vm.runInContext("proxyProblem", env.ctx);
+  const problem = vm.runInContext("main.proxyProblem", env.ctx);
   if (!problem) throw new Error("the popup was told nothing about the policy");
 });
 
@@ -416,7 +448,8 @@ test("a popup command reaches the host and the popup is answered", async () => {
   if (env.popupMessages.length <= before) throw new Error("the popup was not answered after its command");
 });
 
-function openPopupUI() {
+function openPopupUI(options) {
+  const opts = options || {};
   const els = {};
   const makeEl = () => {
     const el = { hidden: false, disabled: false, value: "", children: [], listeners: {} };
@@ -429,13 +462,14 @@ function openPopupUI() {
     el.addEventListener = (name, fn) => { el.listeners[name] = fn; };
     return el;
   };
-  for (const id of ["state", "hint", "warnings", "details", "tailnet", "hostname", "selfip", "port", "login", "connect", "disconnect", "logout", "warning", "exitrow", "exitnode", "account", "accountname", "accounttailnet", "accountmenu", "avatar", "toggle", "search", "machines", "machinesec", "copied"]) {
+  for (const id of ["state", "hint", "warnings", "details", "tailnet", "hostname", "selfip", "port", "login", "connect", "disconnect", "logout", "warning", "exitrow", "exitnode", "account", "accountname", "accounttailnet", "accountmenu", "avatar", "toggle", "search", "machines", "machinesec", "copied", "sessionsec", "sessionrow", "session", "addrow", "sessionname", "addsession", "removesession", "sessionactions", "sessionhint", "sessionnote"]) {
     els[id] = makeEl();
   }
 
   let backgroundPort = null;
   const sent = [];
   const opened = [];
+  const openedIn = [];
   const sandbox = {
     console: { log() {}, warn() {}, error() {} },
     setTimeout: () => 1,
@@ -457,9 +491,19 @@ function openPopupUI() {
           return backgroundPort;
         },
       },
-      tabs: { create: (o) => { opened.push(o.url); } },
+      tabs: { create: (o) => { opened.push(o.url); openedIn.push(o.cookieStoreId || ""); } },
     },
   };
+  if (opts.gecko) {
+    // Gecko exposes the same API as `browser`, with containers on top.
+    const b = sandbox.chrome;
+    delete sandbox.chrome;
+    b.proxy = { onRequest: {} };
+    b.tabs.query = async () => [{ id: 1, cookieStoreId: opts.activeStore || "firefox-default" }];
+    if (opts.createFails) b.tabs.create = (o) => { opened.push(o.url); openedIn.push(o.cookieStoreId || ""); return Promise.reject(new Error("No cookie store exists with ID " + o.cookieStoreId)); };
+    else b.tabs.create = (o) => { opened.push(o.url); openedIn.push(o.cookieStoreId || ""); return Promise.resolve({ id: 2 }); };
+    sandbox.browser = b;
+  }
   sandbox.globalThis = sandbox;
   const ctx = vm.createContext(sandbox);
   vm.runInContext(read("rules.js"), ctx, { filename: "rules.js" });
@@ -467,6 +511,7 @@ function openPopupUI() {
 
   return {
     els: els,
+    openedIn: openedIn,
     push(payload) {
       if (payload && payload.build === undefined) payload = Object.assign({ build: "__TAILTAB_BUILD__" }, payload);
       for (const fn of backgroundPort.listeners) fn(payload);
@@ -847,7 +892,7 @@ test("the token is dropped when the host disconnects", async () => {
 
   env.disconnect();
   await flush();
-  eq(vm.runInContext("proxyToken", env.ctx), "", "the token in memory");
+  eq(vm.runInContext("main.proxyToken", env.ctx), "", "the token in memory");
   // A concurrent challenge must wait for the replacement host's token.
   const challenge = env.authChallenge(ours);
   await flush();
@@ -929,7 +974,7 @@ test("a PAC that cannot be built is reported instead of installed", async () => 
   await flush();
 
   eq(env.log.set, [], "nothing was installed");
-  const problem = vm.runInContext("proxyProblem", env.ctx);
+  const problem = vm.runInContext("main.proxyProblem", env.ctx);
   if (!problem || problem.indexOf("not routed") === -1) {
     throw new Error("the popup was not told routing is broken: " + JSON.stringify(problem));
   }
@@ -942,7 +987,7 @@ test("a rejected proxy configuration is reported, not swallowed", async () => {
   env.status(RUNNING_AUTH);
   await flush();
 
-  const problem = vm.runInContext("proxyProblem", env.ctx);
+  const problem = vm.runInContext("main.proxyProblem", env.ctx);
   if (!problem) throw new Error("a rejected proxy configuration left proxyProblem empty");
   if (problem.indexOf("not routed") === -1 || problem.indexOf("ASCII") === -1) {
     throw new Error("the reason was lost: " + JSON.stringify(problem));
@@ -960,13 +1005,13 @@ test("a proxy configuration that takes clears an earlier problem", async () => {
   await flush();
   env.status(RUNNING_AUTH);
   await flush();
-  if (!vm.runInContext("proxyProblem", env.ctx)) throw new Error("the policy problem was not recorded");
+  if (!vm.runInContext("main.proxyProblem", env.ctx)) throw new Error("the policy problem was not recorded");
 
-  vm.runInContext("proxyProblem", env.ctx);
+  vm.runInContext("main.proxyProblem", env.ctx);
   env.setLevelOfControl("controllable_by_this_extension");
   env.status(Object.assign({}, RUNNING_AUTH, { proxyPort: 64379 }));
   await flush();
-  eq(vm.runInContext("proxyProblem", env.ctx), "", "proxyProblem after a successful write");
+  eq(vm.runInContext("main.proxyProblem", env.ctx), "", "proxyProblem after a successful write");
   eq(env.log.set, ["PROXY 127.0.0.1:64379"], "the PAC that was installed");
 });
 
@@ -1062,7 +1107,7 @@ test("an exit node going offline keeps the browser in exit mode", async () => {
 
   env.status(Object.assign({}, EXIT_RUNNING, { exitNodeActive: false }));
   await flush();
-  eq(vm.runInContext("exitMode()", env.ctx), true, "still in exit mode with the node offline");
+  eq(vm.runInContext("exitMode(main)", env.ctx), true, "still in exit mode with the node offline");
   eq(env.log.lastPac.indexOf("tailtabExitModeProxies") !== -1, true, "the installed PAC is still the exit-mode one");
   eq(env.log.set.length, before, "the PAC was needlessly rewritten");
 
@@ -1216,7 +1261,7 @@ test("a removed exit node remains visible and can be cleared even with no offers
     eq(missing, { value: "removed-node", label: "Selected exit node (unavailable)", disabled: true }, "the missing peer gets an honest placeholder");
     if (!ui.els.state.textContent.includes("blocked")) throw new Error("the popup did not report blocked browsing");
     ui.chooseExitNode("");
-    eq(ui.sent[ui.sent.length - 1], { cmd: "exitnode", id: "" }, "None asks the host to release the kill switch");
+    eq(ui.sent[ui.sent.length - 1], { cmd: "exitnode", id: "", session: "" }, "None asks the host to release the kill switch");
     eq(ui.els.state.textContent, "Connected, exit node offline — browsing blocked", "the UI does not claim success before host confirmation");
   }
 });
@@ -1228,7 +1273,7 @@ test("picking an exit node asks the host and waits for it", () => {
     status: Object.assign({ warnings: [] }, EXIT_RUNNING, { state: "Running", exitNode: "", exitNodeActive: false }),
   });
   ui.chooseExitNode("nodeid-server");
-  eq(ui.sent[ui.sent.length - 1], { cmd: "exitnode", id: "nodeid-server" }, "the command sent");
+  eq(ui.sent[ui.sent.length - 1], { cmd: "exitnode", id: "nodeid-server", session: "" }, "the command sent");
   // Keep the displayed selection host-authoritative while the change is pending.
   eq(ui.els.state.textContent, "Connected", "the state line before the host answers");
 });
@@ -1294,7 +1339,7 @@ test("the account switcher lists held accounts and switches on click", () => {
   eq(ui.accountItems()[0].className, "item on", "the active account is marked");
 
   ui.chooseAccount("p2");
-  eq(ui.sent[ui.sent.length - 1], { cmd: "switch", id: "p2" }, "the switch command");
+  eq(ui.sent[ui.sent.length - 1], { cmd: "switch", id: "p2", session: "" }, "the switch command");
   eq(ui.els.state.textContent, "Switching account…", "the pill while the host works");
 
   ui.push({
@@ -1331,7 +1376,7 @@ test("Add account asks the host and shows the login once it arrives", () => {
       accounts: [{ id: "p1", name: "a@b", tailnet: "t.ts.net", active: true }] },
   });
   ui.clickAddAccount();
-  eq(ui.sent[ui.sent.length - 1], { cmd: "addaccount" }, "the command");
+  eq(ui.sent[ui.sent.length - 1], { cmd: "addaccount", session: "" }, "the command");
   eq(ui.els.accountname.textContent, "Switching…", "header while the host works");
   // The host reports the new profile first and the URL once control answers.
   ui.push({ connected: true, status: { state: "NeedsLogin", authURL: "", error: "You are logged out. The last login error was: fetch control key: context canceled", warnings: ["You are logged out. The last login error was: fetch control key: context canceled"], accounts: [] } });
@@ -1385,11 +1430,11 @@ test("the toggle disconnects a running node and connects a stopped one", () => {
   ui.push({ connected: true, status: { state: "Running", tailnet: "t.ts.net", proxyPort: 1, warnings: [], accounts: [] } });
   eq(ui.els.toggle.className, "on", "toggle on while Running");
   ui.clickToggle();
-  eq(ui.sent[ui.sent.length - 1], { cmd: "down" }, "down");
+  eq(ui.sent[ui.sent.length - 1], { cmd: "down", session: "" }, "down");
   ui.push({ connected: true, status: { state: "Stopped", warnings: [], accounts: [] } });
   eq(ui.els.toggle.className, "", "toggle off while Stopped");
   ui.clickToggle();
-  eq(ui.sent[ui.sent.length - 1], { cmd: "up" }, "up");
+  eq(ui.sent[ui.sent.length - 1], { cmd: "up", session: "" }, "up");
 });
 
 test("more machines than the preview shows are counted, not listed", () => {
@@ -1717,7 +1762,7 @@ test("Firefox waits for durable rules on event-page startup, without restoring p
   resolveRules({ rules: { tailnet: "corp.example.com", subnetRoutes: ["10.42.0.0/16"], exitNode: "n1" } });
   eq(await request, [{ type: "socks", host: "0.0.0.1", port: 1, proxyDNS: true }, null], "saved exit mode blocks before a host answers");
   eq(env.resolve("http://10.42.7.1/")[0].host, "0.0.0.1", "saved routes are retained too");
-  eq(vm.runInContext("proxyToken", env.ctx), "", "the stale token was not restored");
+  eq(vm.runInContext("main.proxyToken", env.ctx), "", "the stale token was not restored");
 });
 
 test("a fast Firefox host cannot be overwritten by delayed startup rules", async () => {
@@ -1812,7 +1857,7 @@ test("a rejected user stop cannot clear a later failure's kill switch", async ()
   await flush();
   env.status(EXIT_RUNNING);
   env.popup("down");
-  vm.runInContext("onHostMessage({ event: 'error', error: 'stop failed' })", env.ctx);
+  vm.runInContext("onHostMessage(main, { event: 'error', error: 'stop failed' })", env.ctx);
   env.status({ state: "NeedsLogin", proxyPort: 64378 });
   eq(env.resolve("https://github.com/")[0].host, "0.0.0.1", "a later login failure remains fail closed");
 });
@@ -1843,7 +1888,7 @@ test("a failure to build a parked PAC never clears the existing proxy", async ()
   env.disconnect();
   await flush();
   eq(env.log.clear, [], "parking failure does not open direct traffic");
-  if (!vm.runInContext("proxyProblem", env.ctx)) throw new Error("parking failure was not reported");
+  if (!vm.runInContext("main.proxyProblem", env.ctx)) throw new Error("parking failure was not reported");
 });
 
 test("a parked configuration does not fight a policy", async () => {
@@ -1953,7 +1998,7 @@ test("Connect while logged out opens the link even when a logged-out warning lan
   const needsLogin = (fields) => ui.push({ connected: true, status: Object.assign({ state: "NeedsLogin", authURL: "", warnings: [], accounts: [] }, fields) });
   needsLogin({});
   ui.clickToggle();
-  eq(ui.sent[ui.sent.length - 1], { cmd: "up" }, "the command");
+  eq(ui.sent[ui.sent.length - 1], { cmd: "up", session: "" }, "the command");
   needsLogin({ error: "You are logged out. The last login error was: fetch control key: context canceled" });
   eq(ui.opened, [], "nothing to open yet");
   eq(ui.els.hint.textContent, "Requesting login link…", "still waiting");
@@ -2013,7 +2058,7 @@ test("a delayed Chromium apply cannot undo a confirmed disconnect", async () => 
   await flush();
   eq(env.log.clear, ["regular"], "the explicit disconnect takes effect");
   eq(env.log.set.length, before, "the old apply cannot reinstall a proxy after it");
-  eq(vm.runInContext("proxyProblem", env.ctx), "", "the successful clear retires the cancelled apply's progress warning");
+  eq(vm.runInContext("main.proxyProblem", env.ctx), "", "the successful clear retires the cancelled apply's progress warning");
 });
 
 test("Chromium serializes outstanding settings writes before installing the latest exit rules", async () => {
@@ -2126,11 +2171,11 @@ test("profile recovery does not clear independent routing or persistence warning
     } });
     env.openPopup();
     await flush();
-    vm.runInContext(reason + " = 'Independent routing warning'", env.ctx);
+    vm.runInContext("main." + reason + " = 'Independent routing warning'", env.ctx);
     failing = false;
     env.fireAlarm("tailtab-heartbeat");
     await flush();
-    eq(vm.runInContext("profileProblem", env.ctx), "", "the recovered profile warning is cleared");
+    eq(vm.runInContext("main.profileProblem", env.ctx), "", "the recovered profile warning is cleared");
     eq(env.popupMessages[env.popupMessages.length - 1][reason], "Independent routing warning", "unrelated warnings survive profile recovery");
   }
 });
@@ -2191,7 +2236,7 @@ test("storage write failures warn about restart protection without falsely claim
       api.storage.session.set = async () => { throw new Error("write failed"); };
       env.status(state);
       await flush();
-      const problem = vm.runInContext("persistenceProblem", env.ctx);
+      const problem = vm.runInContext("main.persistenceProblem", env.ctx);
       if (!problem.includes("could not be saved") || problem.includes(TOKEN)) throw new Error("the storage failure was swallowed or disclosed a credential");
       if (env.resolve) eq(env.resolve("http://wiki/")[0].password, TOKEN, "live routing survives the persistence failure");
       else {
@@ -2210,7 +2255,7 @@ test("storage write failures warn about restart protection without falsely claim
       api.storage.local.set = async () => {};
       env.status(state);
       await flush();
-      eq(vm.runInContext("persistenceProblem", env.ctx), "", "a successful retry clears the persistence warning");
+      eq(vm.runInContext("main.persistenceProblem", env.ctx), "", "a successful retry clears the persistence warning");
       ui.push(env.popupMessages[env.popupMessages.length - 1]);
       eq(ui.els.warning.hidden, true, "the warning disappears on recovery");
       eq(env.log.icons[env.log.icons.length - 1], "icons/connected/icon16.png", "the recovered icon is connected");
@@ -2243,13 +2288,13 @@ test("a successful clear retires an earlier clear failure but preserves independ
   env.popup("down");
   env.status({ state: "Stopped" });
   await flush();
-  if (!vm.runInContext("proxyProblem", env.ctx).includes("clear denied")) throw new Error("the rejected clear was not reported");
+  if (!vm.runInContext("main.proxyProblem", env.ctx).includes("clear denied")) throw new Error("the rejected clear was not reported");
   // Simulate other outstanding errors before retrying only the proxy clear.
-  vm.runInContext("profileProblem = 'Profile storage error'; persistenceProblem = 'Restart protection error'; routingReadProblem = 'Saved routing read error';", env.ctx);
+  vm.runInContext("main.profileProblem = 'Profile storage error'; main.persistenceProblem = 'Restart protection error'; main.routingReadProblem = 'Saved routing read error';", env.ctx);
   env.ctx.chrome.proxy.settings.clear = original;
   await vm.runInContext("clearProxy()", env.ctx);
-  eq(vm.runInContext("proxyProblem", env.ctx), "", "a successful clear retires the earlier operation error");
-  eq(vm.runInContext("[profileProblem, persistenceProblem, routingReadProblem]", env.ctx), ["Profile storage error", "Restart protection error", "Saved routing read error"], "independent failures are not cleared");
+  eq(vm.runInContext("main.proxyProblem", env.ctx), "", "a successful clear retires the earlier operation error");
+  eq(vm.runInContext("[main.profileProblem, main.persistenceProblem, main.routingReadProblem]", env.ctx), ["Profile storage error", "Restart protection error", "Saved routing read error"], "independent failures are not cleared");
 });
 
 test("an old clear completion cannot erase a newer apply failure", async () => {
@@ -2267,7 +2312,7 @@ test("an old clear completion cannot erase a newer apply failure", async () => {
   await flush();
   finishClear();
   await flush();
-  if (!vm.runInContext("proxyProblem", env.ctx).includes("locked by policy")) throw new Error("the stale clear completion erased a newer routing failure");
+  if (!vm.runInContext("main.proxyProblem", env.ctx).includes("locked by policy")) throw new Error("the stale clear completion erased a newer routing failure");
 });
 
 test("a successful park retires obsolete proxy progress without hiding unreadable routing rules", async () => {
@@ -2283,12 +2328,12 @@ test("a successful park retires obsolete proxy progress without hiding unreadabl
   await flush();
   const apply = pending.shift();
   const park = pending.shift();
-  vm.runInContext("routingStorageFailed = true; routingReadProblem = 'Saved routing rules are unreadable';", env.ctx);
+  vm.runInContext("main.routingStorageFailed = true; main.routingReadProblem = 'Saved routing rules are unreadable';", env.ctx);
   park({ levelOfControl: "controlled_by_this_extension" });
   await flush();
   apply({ levelOfControl: "controlled_by_this_extension" });
   await flush();
-  eq(vm.runInContext("proxyProblem", env.ctx), "", "the park supersedes the pending apply's progress warning");
+  eq(vm.runInContext("main.proxyProblem", env.ctx), "", "the park supersedes the pending apply's progress warning");
   env.openPopup();
   eq(env.popupMessages[env.popupMessages.length - 1].proxyProblem, "Saved routing rules are unreadable", "the independent read failure remains visible");
 });
@@ -2299,7 +2344,7 @@ test("Chromium recognizes the actual policy-locked levelOfControl value", async 
   env.status(EXIT_RUNNING);
   await flush();
   eq(env.log.set, [], "no write is attempted against policy");
-  if (!vm.runInContext("proxyProblem", env.ctx).includes("locked by policy")) throw new Error("policy ownership was not reported");
+  if (!vm.runInContext("main.proxyProblem", env.ctx).includes("locked by policy")) throw new Error("policy ownership was not reported");
 });
 
 test("routing persistence coalesces repeats but retries a superseded or failed write", async () => {
@@ -2321,11 +2366,11 @@ test("routing persistence coalesces repeats but retries a superseded or failed w
     writes[1].resolve(); // B committed, but its completion is no longer authoritative.
     writes[2].reject(new Error("write failed"));
     await flush();
-    if (!vm.runInContext("persistenceProblem", env.ctx)) throw new Error("failed current write was not reported");
+    if (!vm.runInContext("main.persistenceProblem", env.ctx)) throw new Error("failed current write was not reported");
     env.status(RUNNING_AUTH);
     eq(writes.length, 4, "failure retries A even though it was saved before B");
     writes[3].resolve(); await flush();
-    eq(vm.runInContext("persistenceProblem", env.ctx), "", "successful retry clears the persistence warning");
+    eq(vm.runInContext("main.persistenceProblem", env.ctx), "", "successful retry clears the persistence warning");
     env.status(RUNNING_AUTH);
     eq(writes.length, 4, "recovered rules are coalesced again");
   }
@@ -2349,12 +2394,12 @@ test("Chromium detects proxy ownership loss and recovers without a host status c
   const settings = env.ctx.chrome.proxy.settings;
   env.setLevelOfControl("controlled_by_other_extensions");
   settings.onChange._fire({ levelOfControl: "controlled_by_other_extensions" });
-  if (!vm.runInContext("proxyProblem", env.ctx).includes("Another extension")) throw new Error("ownership loss was not reported");
+  if (!vm.runInContext("main.proxyProblem", env.ctx).includes("Another extension")) throw new Error("ownership loss was not reported");
   eq(env.log.icons[env.log.icons.length - 1], "icons/blocked/icon16.png", "the icon no longer claims routing");
   env.setLevelOfControl("controllable_by_this_extension");
   settings.onChange._fire({ levelOfControl: "controllable_by_this_extension" });
   await flush();
-  eq(vm.runInContext("proxyProblem", env.ctx), "", "routing recovers when control becomes available");
+  eq(vm.runInContext("main.proxyProblem", env.ctx), "", "routing recovers when control becomes available");
   env.popup("down"); env.status({ state: "Stopped" }); await flush();
   const before = env.log.set.length;
   settings.onChange._fire({ levelOfControl: "controllable_by_this_extension" });
@@ -2369,7 +2414,726 @@ test("a delayed proxy write cannot hide policy taking ownership", async () => {
   env.status(EXIT_RUNNING); await flush();
   env.ctx.chrome.proxy.settings.onChange._fire({ levelOfControl: "not_controllable" });
   finish(); await flush();
-  if (!vm.runInContext("proxyProblem", env.ctx).includes("locked by policy")) throw new Error("the old callback hid the policy lock");
+  if (!vm.runInContext("main.proxyProblem", env.ctx).includes("locked by policy")) throw new Error("the old callback hid the policy lock");
+});
+
+// ---- Container sessions (Gecko): one node per container, on request ----
+
+const WORK = "firefox-container-2";
+const PERSONAL = "firefox-container-1";
+const WORK_RECORD = { profileID: "7b0c1f0e-2f6a-4d3b-9a51-0c4d2e8f1a22", label: "zen-work", name: "Work" };
+const WORK_RUNNING = {
+  state: "Running",
+  proxyPort: 51000,
+  proxyToken: "work-token",
+  tailnet: "tail1a2b3c.ts.net",
+  hostname: "mac-tailtab-zen-work",
+  selfIP: "100.64.0.20",
+};
+const PARKED = [{ type: "socks", host: "0.0.0.1", port: 1, proxyDNS: true }, null];
+const DIRECT = { type: "direct" };
+const withWork = (extra) => Object.assign({ local: { sessions: { [WORK]: WORK_RECORD } } }, extra || {});
+const lastPush = (env) => env.popupMessages[env.popupMessages.length - 1];
+
+test("a container without a node of its own uses the default session", async () => {
+  const env = makeFirefoxEnv();
+  await flush();
+  env.status(RUNNING_AUTH);
+  await flush();
+  eq(env.resolve("http://wiki/", PERSONAL), env.resolve("http://wiki/"), "a container tab routes like any other tab");
+  eq(env.resolve("http://wiki/", "firefox-private"), env.resolve("http://wiki/"), "a private window too");
+  eq(env.resolve("https://github.com/", PERSONAL), DIRECT, "the public internet stays direct");
+  eq(env.log.connects, 1, "no second host is started");
+});
+
+test("a saved container session starts its own host with its own identity", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  eq(env.log.connects, 2, "one host per session");
+  eq(env.host(0).sent[0], { cmd: "init", profileID: "0f8fad5b-d9cb-469f-a165-70867728950e", browser: "zen" }, "the default session's init");
+  eq(env.host(1).sent[0], { cmd: "init", profileID: WORK_RECORD.profileID, browser: "zen-work" }, "the container session's init");
+});
+
+test("a container's requests use only its own node, rules and credential", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(0).status(RUNNING_AUTH);
+  env.host(1).status(Object.assign({}, WORK_RUNNING, { tailnet: "work.example.com", subnetRoutes: ["10.42.0.0/16"] }));
+  await flush();
+  const work = [{ type: "socks", host: "127.0.0.1", port: 51000, proxyDNS: true, username: "tailtab", password: "work-token" }, null];
+  const base = [{ type: "socks", host: "127.0.0.1", port: 64378, proxyDNS: true, username: "tailtab", password: TOKEN }, null];
+  eq(env.resolve("http://nas.work.example.com/", WORK), work, "the container's custom domain goes to its node");
+  eq(env.resolve("http://10.42.7.1/", WORK), work, "the container's subnet route goes to its node");
+  eq(env.resolve("http://wiki/", WORK), work, "a tailnet name in the container goes to its node");
+  eq(env.resolve("http://nas.work.example.com/"), DIRECT, "other tabs do not know the container's domain");
+  eq(env.resolve("http://10.42.7.1/"), DIRECT, "other tabs do not know the container's route");
+  eq(env.resolve("http://wiki/"), base, "other tabs keep the default node and its credential");
+  eq(env.resolve("http://wiki/", PERSONAL), base, "another container keeps the default node");
+  eq(env.resolve("http://host.tail4d5e6f.ts.net/", WORK)[0].password, "work-token", "the default tailnet's names never carry the default credential from the container");
+});
+
+test("a container session that goes down blocks its own container and nothing else", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(0).status(RUNNING_AUTH);
+  env.host(1).status(Object.assign({}, WORK_RUNNING, { exitNode: "n1", exitNodeActive: true }));
+  await flush();
+  eq(env.resolve("https://github.com/", WORK)[0].port, 51000, "the container browses through its exit node");
+  eq(env.resolve("https://github.com/"), DIRECT, "other tabs are not in exit mode");
+
+  env.host(1).drop();
+  await flush();
+  eq(env.resolve("https://github.com/", WORK), PARKED, "the container's kill switch holds without its host");
+  eq(env.resolve("http://wiki/", WORK), PARKED, "its tailnet names are not handed to the default node");
+  eq(env.resolve("https://github.com/"), DIRECT, "other tabs stay direct");
+  eq(env.resolve("http://wiki/")[0].password, TOKEN, "the default node keeps routing");
+
+  env.host(0).drop();
+  await flush();
+  eq(env.resolve("http://wiki/"), PARKED, "the default session parks on its own loss");
+});
+
+test("the default session going down does not touch a container's node", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(0).status(EXIT_RUNNING);
+  env.host(1).status(WORK_RUNNING);
+  await flush();
+  env.host(0).drop();
+  await flush();
+  eq(env.resolve("https://github.com/"), PARKED, "the default kill switch holds");
+  eq(env.resolve("https://github.com/", WORK), DIRECT, "the container is in split mode on its own node");
+  eq(env.resolve("http://wiki/", WORK)[0].password, "work-token", "and still routes its tailnet");
+});
+
+test("container requests wait for the saved sessions and for that session's saved rules", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const env = makeFirefoxEnv({
+    localGet: async (key) => {
+      if (key === "sessions") {
+        await gate;
+        return { sessions: { [WORK]: WORK_RECORD } };
+      }
+      if (key === "rules:" + WORK) return { ["rules:" + WORK]: { tailnet: "work.example.com", subnetRoutes: ["10.42.0.0/16"], exitNode: "n1", enabled: true } };
+      return undefined;
+    },
+  });
+  await flush();
+  eq(env.resolve("https://github.com/"), DIRECT, "tabs outside containers are not held up");
+  const pending = env.resolve("https://github.com/", WORK);
+  if (!pending || typeof pending.then !== "function") throw new Error("a container request was decided before the sessions were known");
+  release();
+  eq(await pending, PARKED, "saved exit mode blocks the container before its host answers");
+  eq(env.resolve("http://10.42.7.1/", WORK), PARKED, "its saved routes are held too");
+  eq(env.resolve("https://github.com/", PERSONAL), DIRECT, "a container without a session is released");
+});
+
+test("an unreadable or malformed session list blocks every container, nothing else, and recovers", async () => {
+  for (const bad of ["throws", "malformed"]) {
+    let failing = true;
+    const env = makeFirefoxEnv({
+      localGet: async (key) => {
+        if (key !== "sessions") return undefined;
+        if (failing && bad === "throws") throw new Error("storage unavailable");
+        if (failing) return { sessions: "firefox-container-2" };
+        return { sessions: { [WORK]: WORK_RECORD } };
+      },
+    });
+    await flush();
+    env.status(RUNNING_AUTH);
+    eq(env.resolve("https://github.com/", WORK), PARKED, bad + ": a container that may have its own node is blocked");
+    eq(env.resolve("https://github.com/", PERSONAL), PARKED, bad + ": so is every other container");
+    eq(env.resolve("https://github.com/"), DIRECT, bad + ": tabs outside containers are unaffected");
+    eq(env.resolve("http://wiki/")[0].password, TOKEN, bad + ": the default node keeps routing");
+    eq(env.log.connects, 1, bad + ": no host is started from an unreadable list");
+    env.openPopup();
+    if (!/could not be loaded/.test(lastPush(env).sessionsProblem)) throw new Error(bad + ": the popup was not told");
+
+    failing = false;
+    env.fireAlarm("tailtab-heartbeat");
+    await flush();
+    eq(env.log.connects, 2, bad + ": the retry starts the saved session");
+    eq(lastPush(env).sessionsProblem, "", bad + ": the warning is retired");
+    eq(env.resolve("https://github.com/", PERSONAL), DIRECT, bad + ": other containers are released");
+    eq(env.resolve("http://wiki/", WORK), PARKED, bad + ": the saved session waits for its own host");
+  }
+});
+
+test("the popup follows a container's session and drives only that host", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(0).status(RUNNING_AUTH);
+  env.host(1).status(WORK_RUNNING);
+  const popup = env.openPopup();
+  eq(lastPush(env).session, "", "a popup starts on the default session");
+  eq(lastPush(env).status.proxyPort, 64378, "with the default node's status");
+  eq(lastPush(env).sessions, [{ key: WORK, name: "Work" }], "and the list of container sessions");
+
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  eq(lastPush(env).session, WORK, "the view moves to the container");
+  eq(lastPush(env).status.proxyPort, 51000, "with the container node's status");
+  if (JSON.stringify(env.popupMessages).indexOf("work-token") !== -1) throw new Error("a container's token was pushed to the popup");
+
+  popup.onMessage._fire({ cmd: "exitnode", id: "n9" });
+  eq(env.host(1).sent[env.host(1).sent.length - 1], { cmd: "exitnode", id: "n9" }, "the command reaches the container's host");
+  eq(env.host(0).cmds().indexOf("exitnode"), -1, "and not the default host");
+
+  popup.onMessage._fire({ cmd: "down" });
+  eq(env.resolve("http://wiki/", WORK)[0].port, 51000, "the command alone releases nothing");
+  env.host(0).status(Object.assign({}, RUNNING_AUTH, { state: "Stopped" }));
+  eq(env.resolve("http://wiki/", WORK)[0].port, 51000, "another session's stop cannot confirm it");
+  env.host(0).status(RUNNING_AUTH);
+  env.host(1).status({ state: "Stopped", proxyPort: 51000 });
+  eq(env.resolve("http://wiki/", WORK), DIRECT, "the container's confirmed stop releases the container");
+  eq(env.resolve("http://wiki/")[0].port, 64378, "the default session was not stopped");
+
+  popup.onMessage._fire({ cmd: "view", session: PERSONAL });
+  eq(lastPush(env).session, "", "a container without a session shows the default one");
+  popup.onMessage._fire({ cmd: "view", session: "firefox-container-2/../x" });
+  eq(lastPush(env).session, "", "a malformed key shows the default one");
+});
+
+test("a command for a session the popup is no longer showing is dropped", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const env = makeFirefoxEnv({
+    localGet: async (key) => {
+      if (key !== "sessions") return undefined;
+      await gate;
+      return { sessions: { [WORK]: WORK_RECORD } };
+    },
+  });
+  await flush();
+  env.host(0).status(RUNNING_AUTH);
+  // The popup opens in the Work container before the saved sessions are known, so it shows the default node.
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  eq(lastPush(env).session, "", "the default session is on screen");
+  release();
+  await flush();
+  env.host(1).status(WORK_RUNNING);
+  eq(lastPush(env).session, WORK, "the view has moved to the container");
+
+  // Clicks made on the old screen arrive now.
+  for (const cmd of ["logout", "down", "up", "switch", "addaccount", "exitnode"]) {
+    popup.onMessage._fire({ cmd: cmd, id: "x", session: "" });
+  }
+  await flush();
+  eq(env.host(1).cmds().filter((c) => c !== "init" && c !== "status"), [], "none of them reaches the container's node");
+  eq(env.host(0).cmds().filter((c) => c !== "init" && c !== "status"), [], "nor the default node, which is no longer on screen");
+  eq(env.resolve("http://wiki/", WORK)[0].port, 51000, "the container keeps routing");
+
+  popup.onMessage._fire({ cmd: "logout", session: WORK });
+  eq(env.host(1).cmds().pop(), "logout", "a command that names the session on screen goes through");
+});
+
+test("a popup opened before the saved sessions load still lands on its container", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const env = makeFirefoxEnv({
+    localGet: async (key) => {
+      if (key !== "sessions") return undefined;
+      await gate;
+      return { sessions: { [WORK]: WORK_RECORD } };
+    },
+  });
+  await flush();
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  eq(lastPush(env).session, "", "nothing to show yet");
+  release();
+  await flush();
+  eq(lastPush(env).session, WORK, "the view moves once the session exists");
+});
+
+test("adding a container session saves its record first, then starts a host of its own", async () => {
+  let connectsAtSave = -1;
+  let env;
+  env = makeFirefoxEnv({ localSet: async (v) => { if (v.sessions) connectsAtSave = env.log.connects; } });
+  await flush();
+  env.status(RUNNING_AUTH);
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "addsession", store: WORK, name: "  Work Stuff!  " });
+  await flush();
+
+  const saved = env.log.localSet.filter((v) => v.sessions).pop().sessions;
+  eq(Object.keys(saved), [WORK], "the saved list");
+  const record = saved[WORK];
+  eq([record.label, record.name], ["zen-work-stuff", "Work Stuff!"], "the label and name");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(record.profileID)) throw new Error("the profile ID is not a lowercase UUID: " + record.profileID);
+  if (record.profileID === "0f8fad5b-d9cb-469f-a165-70867728950e") throw new Error("the container reused the default identity");
+  eq(connectsAtSave, 1, "the record was stored before the second host existed");
+  eq(env.log.connects, 2, "the container's host was started");
+  eq(env.host(1).sent[0], { cmd: "init", profileID: record.profileID, browser: "zen-work-stuff" }, "its init");
+  eq(lastPush(env).session, WORK, "the popup moves to the new session");
+  eq(env.resolve("http://wiki/", WORK), PARKED, "the container waits for its own node");
+  eq(env.resolve("http://wiki/")[0].password, TOKEN, "other tabs are unchanged");
+  const rules = env.log.localSet.filter((v) => v["rules:" + WORK]).pop();
+  if (!rules) throw new Error("the new session did not overwrite whatever rules an older one left");
+
+  for (const store of ["firefox-default", "firefox-private", "firefox-container-2; x", "", null, WORK]) {
+    popup.onMessage._fire({ cmd: "addsession", store: store, name: "x" });
+  }
+  await flush();
+  eq(env.log.connects, 2, "invalid stores and a repeat add start nothing");
+});
+
+test("the hostname label is short, lowercase and never empty", async () => {
+  const env = makeFirefoxEnv();
+  await flush();
+  const label = (name, store) => vm.runInContext("sessionLabel(" + JSON.stringify(store || WORK) + ", " + JSON.stringify(name) + ")", env.ctx);
+  eq(label("Work"), "zen-work", "a plain name");
+  eq(label("Très Personnel ✨"), "zen-tr-s-personn", "accents and symbols collapse, and the result fits 16 characters");
+  eq(label(""), "zen-c2", "no name falls back to the container number");
+  eq(label("✨✨"), "zen-c2", "a name with nothing usable too");
+  eq(label("a----------b----c"), "zen-a-b-c", "runs of separators collapse");
+  eq(label("abcdefghijk-lmnop"), "zen-abcdefghijk", "a cut never leaves a trailing hyphen");
+  eq(label("", "firefox-container-1234567890"), "zen-c1234567890", "the longest container number still fits");
+  for (const name of ["Work", "Très Personnel ✨", "", "abcdefghijk-lmnop"]) {
+    if (!/^[a-z][a-z0-9-]{0,15}$/.test(label(name))) throw new Error("the host would refuse the label for " + JSON.stringify(name));
+  }
+});
+
+// The extension decides what counts as a stored session with the host's own
+// two rules. If they drift, a record the extension trusts would be refused by
+// the host on every start.
+test("a stored session is validated with the host's own identity and name rules", async () => {
+  const root = path.resolve(SRC, "..");
+  const goRule = (file, name) => {
+    const src = fs.readFileSync(path.join(root, file), "utf8");
+    const m = src.match(new RegExp(name + "\\s*=\\s*regexp\\.MustCompile\\(`([^`]+)`\\)"));
+    if (!m) throw new Error("no " + name + " in " + file);
+    return m[1];
+  };
+  const env = makeFirefoxEnv();
+  await flush();
+  eq(vm.runInContext("SESSION_LABEL.source", env.ctx), goRule("cmd/tailtab/host.go", "browserNameRE"), "the hostname label rule");
+  eq(vm.runInContext("SESSION_PROFILE_ID.source", env.ctx), goRule("internal/nm/nm.go", "profileIDRE"), "the profile ID rule");
+});
+
+test("a container given no name is called by its number", async () => {
+  const env = makeFirefoxEnv();
+  await flush();
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "addsession", store: WORK, name: "   " });
+  await flush();
+  const record = env.log.localSet.filter((v) => v.sessions).pop().sessions[WORK];
+  eq([record.name, record.label], ["Container 2", "zen-c2"], "the name and label");
+  eq(lastPush(env).sessions, [{ key: WORK, name: "Container 2" }], "what the picker shows");
+});
+
+// Two addsession messages for one container before the first storage write lands.
+test("a double click on add stores the identity the node was created with", async () => {
+  const env = makeFirefoxEnv();
+  await flush();
+  env.status(RUNNING_AUTH);
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "addsession", store: WORK, name: "Work" });
+  popup.onMessage._fire({ cmd: "addsession", store: WORK, name: "Work" });
+  await flush();
+  eq(env.log.connects, 2, "one host for the container");
+  const started = env.host(1).sent[0].profileID;
+  const stored = env.log.localSet.filter((v) => v.sessions).pop().sessions[WORK].profileID;
+  eq(stored, started, "the identity a restart will load is the one the running node was created with");
+});
+
+test("two adds that overlap both survive in storage", async () => {
+  const env = makeFirefoxEnv();
+  await flush();
+  env.status(RUNNING_AUTH);
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "addsession", store: WORK, name: "Work" });
+  popup.onMessage._fire({ cmd: "addsession", store: PERSONAL, name: "Personal" });
+  await flush();
+  eq(env.log.connects, 3, "both hosts were started");
+  const stored = env.log.localSet.filter((v) => v.sessions).pop().sessions;
+  eq(Object.keys(stored).sort(), [PERSONAL, WORK], "both records are in the last write");
+});
+
+test("an add that overlaps a removal's write is not erased by it", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  env.status(RUNNING_AUTH);
+  env.host(1).status({ state: "NeedsLogin", proxyPort: 51000 });
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  popup.onMessage._fire({ cmd: "addsession", store: PERSONAL, name: "Personal" });
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  popup.onMessage._fire({ cmd: "removesession", session: WORK });
+  await flush();
+  const stored = env.log.localSet.filter((v) => v.sessions).pop().sessions;
+  eq(Object.keys(stored), [PERSONAL], "the last write still holds the session that is running");
+});
+
+test("a removed session is not written back by an add that started before the removal landed", async () => {
+  const gates = [];
+  const env = makeFirefoxEnv(withWork({
+    localSet: (v) => (v.sessions ? new Promise((release) => gates.push(release)) : undefined),
+  }));
+  await flush();
+  env.status(RUNNING_AUTH);
+  env.host(1).status({ state: "NeedsLogin", proxyPort: 51000 });
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  popup.onMessage._fire({ cmd: "removesession", session: WORK });
+  await flush(); // the removal's write is now in flight
+  eq(gates.length, 1, "the removal is writing");
+  popup.onMessage._fire({ cmd: "addsession", store: PERSONAL, name: "Personal" });
+  await flush();
+  // Let the writes land in the order they were issued, however many are in flight.
+  for (let i = 0; i < gates.length; i++) {
+    gates[i]();
+    await flush();
+  }
+  eq(lastPush(env).sessions.map((s) => s.key), [PERSONAL], "only the added session is running");
+  const stored = env.log.localSet.filter((v) => v.sessions).pop().sessions;
+  eq(Object.keys(stored), [PERSONAL], "and only it is stored: the removed, logged-out node must not return at the next start");
+});
+
+test("removing a node that still holds another logged-in account is reported", async () => {
+  const other = { id: "p2", name: "bob@github", tailnet: "tail4d5e6f.ts.net", active: false };
+
+  // "Add account…" was started: the node sits in NeedsLogin on an empty profile, so there is nothing to log out.
+  let env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(1).status({ state: "NeedsLogin", proxyPort: 51000, proxyToken: "work-token", accounts: [other] });
+  let popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  popup.onMessage._fire({ cmd: "removesession", session: WORK });
+  await flush();
+  eq(lastPush(env).sessions, [], "the session is removed");
+  if (!/1 other account that stayed logged in/.test(lastPush(env).sessionsProblem)) throw new Error("the account left behind was not reported: " + lastPush(env).sessionsProblem);
+
+  // Two accounts, one active: the logout only covers the active one.
+  env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(1).status(Object.assign({}, WORK_RUNNING, { accounts: [{ id: "p1", name: "alice@github", active: true }, other, { id: "p3", name: "carol@github", active: false }] }));
+  popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  popup.onMessage._fire({ cmd: "removesession", session: WORK });
+  await flush();
+  env.host(1).status({ state: "NeedsLogin", proxyPort: 51000, proxyToken: "work-token", accounts: [other] });
+  await flush();
+  eq(lastPush(env).sessions, [], "the session is removed after the confirmed logout");
+  if (!/2 other accounts that stayed logged in/.test(lastPush(env).sessionsProblem)) throw new Error("the accounts left behind were not reported: " + lastPush(env).sessionsProblem);
+});
+
+test("a container session that cannot be saved is not created", async () => {
+  const env = makeFirefoxEnv({ localSet: async (v) => { if (v.sessions) throw new Error("quota exceeded"); } });
+  await flush();
+  env.status(RUNNING_AUTH);
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "addsession", store: WORK, name: "Work" });
+  await flush();
+  eq(env.log.connects, 1, "no host without a stored record");
+  eq(lastPush(env).session, "", "the popup stays on the default session");
+  if (!/could not be saved/.test(lastPush(env).sessionsProblem)) throw new Error("the failure was not reported");
+  eq(env.resolve("http://wiki/", WORK)[0].password, TOKEN, "the container keeps using the default node");
+});
+
+test("Chromium has no container sessions", async () => {
+  const env = makeEnv(withWork());
+  await flush();
+  env.status(RUNNING_AUTH);
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "addsession", store: WORK, name: "Work" });
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  await flush();
+  eq(env.log.connects, 1, "one host");
+  eq(lastPush(env).session, "", "one session");
+  eq(lastPush(env).sessions, [], "nothing to pick");
+});
+
+test("removing a container session logs its node out first, then forgets it", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(0).status(RUNNING_AUTH);
+  env.host(1).status(WORK_RUNNING);
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+
+  popup.onMessage._fire({ cmd: "removesession", session: PERSONAL });
+  await flush();
+  eq(env.host(1).cmds().indexOf("logout"), -1, "a key that is not the one on screen removes nothing");
+
+  popup.onMessage._fire({ cmd: "removesession", session: WORK });
+  await flush();
+  eq(env.host(1).cmds().pop(), "logout", "the node is asked to log out");
+  eq(env.host(1).closed(), false, "the host stays until it confirms");
+  eq(env.log.localSet.filter((v) => v.sessions), [], "the record stays until it confirms");
+  eq(env.resolve("http://wiki/", WORK)[0].port, 51000, "the container is not handed to the default node meanwhile");
+
+  env.host(1).status({ state: "NeedsLogin", proxyPort: 51000 });
+  await flush();
+  eq(env.host(1).closed(), true, "the host is closed");
+  eq(env.log.localSet.filter((v) => v.sessions).pop().sessions, {}, "the record is gone");
+  eq(env.log.localRemoved, ["rules:" + WORK], "its saved rules are gone");
+  eq(lastPush(env).session, "", "the popup returns to the default session");
+  eq(lastPush(env).sessions, [], "the picker is empty");
+  eq(lastPush(env).sessionsProblem, "", "a confirmed logout leaves no warning");
+  eq(env.resolve("http://wiki/", WORK)[0].password, TOKEN, "the container now uses the default node");
+
+  const connects = env.log.connects;
+  env.host(1).status(WORK_RUNNING);
+  env.host(1).drop();
+  env.fireAlarm("tailtab-heartbeat");
+  env.runAllTimers();
+  await flush();
+  eq(env.log.connects, connects, "a removed session is never reconnected");
+  eq(env.resolve("http://wiki/", WORK)[0].password, TOKEN, "a late message from the removed host changes nothing");
+});
+
+test("a removed node that never confirmed its logout is reported", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(0).status(RUNNING_AUTH);
+  env.host(1).status(WORK_RUNNING);
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  popup.onMessage._fire({ cmd: "removesession", session: WORK });
+  await flush();
+  env.host(1).drop();
+  await flush();
+  eq(lastPush(env).sessions, [], "the session is removed all the same");
+  if (!/admin console/.test(lastPush(env).sessionsProblem)) throw new Error("the unconfirmed logout was not reported");
+  const connects = env.log.connects;
+  env.runAllTimers();
+  eq(env.log.connects, connects, "the dropped host is not restarted");
+});
+
+test("a container session that was never logged in is removed without a logout", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(1).status({ state: "NeedsLogin", proxyPort: 51000 });
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  popup.onMessage._fire({ cmd: "removesession", session: WORK });
+  await flush();
+  eq(env.host(1).cmds().indexOf("logout"), -1, "nothing to log out");
+  eq(env.host(1).closed(), true, "the host is closed");
+  eq(lastPush(env).sessionsProblem, "", "no warning");
+});
+
+test("a removal that cannot be saved keeps the session", async () => {
+  const env = makeFirefoxEnv(withWork({ localSet: async (v) => { if (v.sessions) throw new Error("storage unavailable"); } }));
+  await flush();
+  env.host(1).status({ state: "NeedsLogin", proxyPort: 51000 });
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  popup.onMessage._fire({ cmd: "removesession", session: WORK });
+  await flush();
+  eq(env.host(1).closed(), false, "the host is kept");
+  eq(lastPush(env).session, WORK, "the session is still there");
+  if (!/could not be removed/.test(lastPush(env).sessionsProblem)) throw new Error("the failure was not reported");
+});
+
+test("each session saves its own rules and never a credential", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(0).status(RUNNING_AUTH);
+  env.host(1).status(Object.assign({}, WORK_RUNNING, { exitNode: "n1", exitNodeActive: true, subnetRoutes: ["10.42.0.0/16"] }));
+  await flush();
+  const own = env.log.localSet.filter((v) => v["rules:" + WORK]).pop()["rules:" + WORK];
+  eq(own, { tailnet: "tail1a2b3c.ts.net", subnetRoutes: ["10.42.0.0/16"], exitNode: "n1", enabled: true }, "the container's snapshot");
+  const base = env.log.localSet.filter((v) => v.rules).pop().rules;
+  eq(base, { tailnet: "tail4d5e6f.ts.net", subnetRoutes: [], exitNode: "", enabled: true }, "the default snapshot is untouched by it");
+  const everything = JSON.stringify([env.log.localSet, env.log.sessionSet]);
+  for (const secret of ["work-token", TOKEN]) {
+    if (everything.indexOf(secret) !== -1) throw new Error("a token reached storage: " + secret);
+  }
+  if (!env.log.sessionSet.some((v) => v["status:" + WORK])) throw new Error("the container's status was not kept under its own key");
+});
+
+test("a restart restores each session's saved rules to its own container", async () => {
+  const env = makeFirefoxEnv({
+    local: {
+      sessions: { [WORK]: WORK_RECORD },
+      rules: { tailnet: "tail4d5e6f.ts.net", subnetRoutes: [], exitNode: "", enabled: true },
+      ["rules:" + WORK]: { tailnet: "work.example.com", subnetRoutes: [], exitNode: "n1", enabled: true },
+    },
+  });
+  await flush();
+  eq(env.resolve("https://github.com/", WORK), PARKED, "the container's exit mode is a kill switch before its host answers");
+  eq(env.resolve("https://github.com/"), DIRECT, "the default session's split mode is its own");
+  eq(env.resolve("http://nas.work.example.com/"), DIRECT, "and it does not inherit the container's domain");
+});
+
+test("the heartbeat keeps every session's host alive and refreshed", async () => {
+  const env = makeFirefoxEnv(withWork());
+  await flush();
+  env.host(0).status({ state: "Starting", proxyPort: 1111 });
+  env.host(1).drop();
+  await flush();
+  const sentBefore = env.host(0).sent.length;
+  env.fireAlarm("tailtab-heartbeat");
+  await flush();
+  eq(env.log.connects, 3, "the container's dead host is replaced");
+  eq(env.host(2).sent[0], { cmd: "init", profileID: WORK_RECORD.profileID, browser: "zen-work" }, "with the same identity");
+  eq(env.host(0).sent[sentBefore], { cmd: "status" }, "a live host gets its status refresh");
+});
+
+test("an unreadable container record blocks that container until it is removed", async () => {
+  const env = makeFirefoxEnv({
+    local: { sessions: { [WORK]: { profileID: "../../etc/passwd", label: "zen-work", name: "Work" }, [PERSONAL]: Object.assign({}, WORK_RECORD, { label: "zen-personal", name: "Personal" }) } },
+  });
+  await flush();
+  env.host(0).status(RUNNING_AUTH);
+  eq(env.log.connects, 2, "no host is started for the unreadable record");
+  eq(env.log.sentFull.filter((m) => m.cmd === "init").map((m) => m.profileID).indexOf("../../etc/passwd"), -1, "its identity never reaches a host");
+  eq(env.resolve("https://github.com/", WORK), PARKED, "the container is blocked");
+  eq(env.resolve("http://wiki/", WORK), PARKED, "and not handed to the default node");
+  eq(env.resolve("http://wiki/")[0].password, TOKEN, "other tabs are unaffected");
+
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  if (!/unreadable/.test(lastPush(env).proxyProblem)) throw new Error("the popup does not explain the block");
+  popup.onMessage._fire({ cmd: "removesession", session: WORK });
+  await flush();
+  eq(Object.keys(env.log.localSet.filter((v) => v.sessions).pop().sessions), [PERSONAL], "only that record is dropped");
+  eq(env.resolve("http://wiki/", WORK)[0].password, TOKEN, "the container is released to the default node");
+});
+
+test("tabs in a container with its own node show that node's state", async () => {
+  const env = makeFirefoxEnv(withWork({ tabs: [{ id: 7, cookieStoreId: WORK }, { id: 8, cookieStoreId: "firefox-default" }] }));
+  await flush();
+  env.host(1).status(WORK_RUNNING);
+  await flush();
+  eq(env.log.tabIcons[env.log.tabIcons.length - 1], { tabId: 7, icon: "icons/connected/icon16.png" }, "the container's tab");
+  eq(env.log.tabIcons.filter((i) => i.tabId === 8), [], "a tab outside the container keeps the toolbar icon");
+  eq(env.log.icons[env.log.icons.length - 1], "icons/attention/icon16.png", "the toolbar icon still follows the default session");
+
+  const painted = env.log.tabIcons.length;
+  env.tabUpdated({ id: 7, cookieStoreId: WORK });
+  eq(env.log.tabIcons.length, painted + 1, "a navigation repaints the container's tab");
+  env.tabUpdated({ id: 8, cookieStoreId: "firefox-default" });
+  eq(env.log.tabIcons.length, painted + 1, "and leaves other tabs alone");
+
+  env.host(1).status({ state: "NeedsLogin", proxyPort: 51000 });
+  const popup = env.openPopup();
+  popup.onMessage._fire({ cmd: "view", session: WORK });
+  popup.onMessage._fire({ cmd: "removesession", session: WORK });
+  await flush();
+  eq(env.log.tabIcons[env.log.tabIcons.length - 1], { tabId: 7, icon: null }, "removal hands the tab back to the toolbar icon");
+});
+
+test("the popup asks for the active container's session and offers to create one", async () => {
+  const ui = openPopupUI({ gecko: true, activeStore: WORK });
+  await flush();
+  eq(ui.sent, [{ cmd: "status" }, { cmd: "view", session: WORK }], "what the popup asks for on opening");
+  ui.push({ status: { state: "Running", proxyPort: 64378, tailnet: "tail4d5e6f.ts.net" }, connected: true, session: "", sessions: [] });
+  eq(ui.els.sessionsec.hidden, false, "the section is shown in a container");
+  eq(ui.els.sessionrow.hidden, true, "no picker without sessions");
+  eq([ui.els.addrow.hidden, ui.els.addsession.hidden, ui.els.addsession.disabled], [false, false, false], "the offer, with a name to type");
+  eq(ui.els.removesession.hidden, true, "nothing to remove");
+  eq(ui.els.sessionhint.hidden, true, "no exit node here, so nothing to warn about");
+  ui.els.sessionname.value = "  Work ";
+  ui.els.addsession.listeners.click();
+  eq(ui.sent[ui.sent.length - 1], { cmd: "addsession", store: WORK, name: "Work" }, "the request carries the typed name");
+  const sent = ui.sent.length;
+  ui.els.addsession.listeners.click();
+  ui.push({ status: { state: "Running", proxyPort: 64378 }, connected: true, session: "", sessions: [] });
+  ui.els.addsession.listeners.click();
+  eq(ui.sent.length, sent, "a second click while the add is pending sends nothing");
+  eq(ui.els.addsession.disabled, true, "and the button says so");
+
+  ui.push({ status: { state: "Running", proxyPort: 64378 }, connected: true, session: "", sessions: [], sessionsProblem: "The container's session could not be saved, so it was not created." });
+  eq(ui.els.addsession.disabled, false, "a reported failure gives the button back");
+  eq(ui.els.sessionnote.textContent, "The container's session could not be saved, so it was not created.", "and shows why");
+});
+
+test("the offer warns when the container would leave an exit node behind", async () => {
+  const ui = openPopupUI({ gecko: true, activeStore: WORK });
+  await flush();
+  ui.push({ status: { state: "Running", proxyPort: 64378, exitNode: "n1", exitNodeActive: true, exitNodes: [{ id: "n1", name: "exit", online: true }] }, connected: true, session: "", sessions: [] });
+  eq(ui.els.sessionhint.hidden, false, "the hint is shown");
+  if (!/stop using the exit node/.test(ui.els.sessionhint.textContent)) throw new Error("the hint does not say what changes: " + ui.els.sessionhint.textContent);
+});
+
+test("a page for a node whose container was deleted is not opened somewhere else", async () => {
+  const ui = openPopupUI({ gecko: true, activeStore: "firefox-default", createFails: true });
+  await flush();
+  const login = "https://login.tailscale.com/a/abc123";
+  ui.push({ status: { state: "NeedsLogin", authURL: login }, connected: true, session: WORK, sessions: [{ key: WORK, name: "Work" }] });
+  ui.els.login.listeners.click();
+  await flush();
+  eq(ui.openedIn, [WORK], "one attempt, in the node's own container");
+  if (!/no longer available/.test(ui.els.hint.textContent)) throw new Error("the failure was not explained: " + ui.els.hint.textContent);
+});
+
+test("a container's node is picked, logged in and browsed in its container, and removed in two steps", async () => {
+  const ui = openPopupUI({ gecko: true, activeStore: WORK });
+  await flush();
+  const login = "https://login.tailscale.com/a/abc123";
+  ui.push({ status: { state: "NeedsLogin", authURL: login }, connected: true, session: WORK, sessions: [{ key: WORK, name: "Work" }] });
+  eq(ui.els.session.children.map((c) => [c.value, c.textContent]), [["", "All other tabs"], [WORK, "Work"]], "the picker");
+  eq(ui.els.session.value, WORK, "the picker shows the session on screen");
+  eq(ui.els.addsession.hidden, true, "no offer once the container has a node");
+  eq(ui.els.hint.textContent, "Log in to connect this container to a tailnet.", "the hint names the container");
+  eq(ui.opened, [], "a login link nobody asked for is not opened");
+
+  ui.els.login.listeners.click();
+  eq([ui.opened.pop(), ui.openedIn.pop()], [login, WORK], "the login page opens in the container");
+
+  ui.push({ status: { state: "Running", proxyPort: 51000, tailnet: "tail1a2b3c.ts.net", peers: [{ name: "wiki", dnsName: "wiki.tail1a2b3c.ts.net", ip: "100.64.0.5", online: true }] }, connected: true, session: WORK, sessions: [{ key: WORK, name: "Work" }] });
+  ui.els.machines.children[0].children[0].listeners.click();
+  eq([ui.opened.pop(), ui.openedIn.pop()], ["http://wiki.tail1a2b3c.ts.net/", WORK], "a machine opens in the container too");
+
+  ui.els.removesession.listeners.click();
+  eq(ui.sent[ui.sent.length - 1].cmd === "removesession", false, "the first click only arms");
+  eq(ui.els.removesession.textContent, "Confirm: log out and remove", "and says what the second does");
+  ui.els.removesession.listeners.click();
+  eq(ui.sent[ui.sent.length - 1], { cmd: "removesession", session: WORK }, "the second click removes");
+
+  ui.els.session.value = "";
+  ui.els.session.listeners.change({ target: ui.els.session });
+  eq(ui.sent[ui.sent.length - 1], { cmd: "view", session: "" }, "the picker switches the view");
+});
+
+test("every popup command names the session on screen", async () => {
+  const ui = openPopupUI({ gecko: true, activeStore: WORK });
+  await flush();
+  const sessions = [{ key: WORK, name: "Work" }];
+  ui.push({ status: { state: "Running", proxyPort: 51000, exitNodes: [{ id: "n1", name: "exit", online: true }], accounts: [{ id: "p1", name: "a", active: true }, { id: "p2", name: "b" }] }, connected: true, session: WORK, sessions: sessions });
+  ui.chooseExitNode("n1");
+  eq(ui.sent[ui.sent.length - 1], { cmd: "exitnode", id: "n1", session: WORK }, "exit node");
+  ui.clickToggle();
+  eq(ui.sent[ui.sent.length - 1], { cmd: "down", session: WORK }, "disconnect");
+  ui.chooseAccount("p2");
+  eq(ui.sent[ui.sent.length - 1], { cmd: "switch", id: "p2", session: WORK }, "account switch");
+  ui.els.logout.listeners.click();
+  ui.els.logout.listeners.click();
+  eq(ui.sent[ui.sent.length - 1], { cmd: "logout", session: WORK }, "log out");
+
+  ui.push({ status: { state: "Stopped", proxyPort: 64378 }, connected: true, session: "", sessions: sessions });
+  ui.clickToggle();
+  eq(ui.sent[ui.sent.length - 1], { cmd: "up", session: "" }, "after the view moves, commands name the new session");
+});
+
+test("the default view opens pages outside any container, and Chromium never shows the picker", async () => {
+  const gecko = openPopupUI({ gecko: true });
+  await flush();
+  eq(gecko.sent, [{ cmd: "status" }], "no view request outside a container");
+  const login = "https://login.tailscale.com/a/abc123";
+  gecko.push({ status: { state: "NeedsLogin", authURL: login }, connected: true, session: "", sessions: [{ key: WORK, name: "Work" }] });
+  eq(gecko.els.sessionsec.hidden, false, "the picker is offered once a session exists");
+  eq(gecko.els.addsession.hidden, true, "nothing to add outside a container");
+  gecko.els.login.listeners.click();
+  eq([gecko.opened.pop(), gecko.openedIn.pop()], [login, ""], "the default node logs in outside containers");
+
+  const chromium = openPopupUI();
+  chromium.push({ status: { state: "Running", proxyPort: 64378 }, connected: true, session: "", sessions: [{ key: WORK, name: "Work" }] });
+  eq(chromium.els.sessionsec.hidden, true, "no picker on Chromium");
+});
+
+test("a login requested for one session is not opened for another", async () => {
+  const ui = openPopupUI({ gecko: true, activeStore: WORK });
+  await flush();
+  ui.push({ status: { state: "NeedsLogin" }, connected: true, session: "", sessions: [{ key: WORK, name: "Work" }] });
+  ui.els.connect.listeners.click();
+  ui.push({ status: { state: "NeedsLogin", authURL: "https://login.tailscale.com/a/work" }, connected: true, session: WORK, sessions: [{ key: WORK, name: "Work" }] });
+  eq(ui.opened, [], "the other session's link is offered, not opened");
+  eq(ui.els.login.hidden, false, "it is still offered");
 });
 
 (async () => {
