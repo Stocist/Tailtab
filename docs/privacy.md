@@ -4,9 +4,10 @@ Tailtab does not collect, sell or share your data. It has no analytics, no telem
 
 ## What stays on your computer
 
-- A random profile ID, the routing rules of your tailnet and, if you set one, the address of your coordination server. The extension keeps these in the browser's extension storage.
-- Your Tailscale node key and state. The native host keeps these in your user profile, one directory per browser profile.
+- A random profile ID, the routing rules of your tailnet and, if you set one, the address of your coordination server. The extension keeps these in the browser's extension storage. If you give a container its own node, the same is kept for it, along with the name you give it.
+- Your Tailscale node key and state. The native host keeps these in your user profile, one directory per browser profile and one per container node.
 - The proxy credential. The host generates it at every start and the extension holds it in memory only.
+- Which container a tab is in. The extension uses this to pick the node for a request and does not store it. It does not read cookies.
 
 ## What leaves your computer
 

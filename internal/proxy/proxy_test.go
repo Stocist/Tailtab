@@ -1005,3 +1005,113 @@ func TestExitModeStillNeedsTheToken(t *testing.T) {
 		t.Errorf("SOCKS5 accepted method %d in exit mode, want 0xff", method)
 	}
 }
+
+// socksTunnel opens an authenticated SOCKS5 tunnel to "wiki:80" and returns it
+// once the reply has been consumed.
+func socksTunnel(t *testing.T, p *Server) *net.TCPConn {
+	t.Helper()
+	conn, method := socks5Greet(t, p.Port(), socksPassword)
+	if method != socksPassword {
+		t.Fatalf("the server chose method %d, want password authentication", method)
+	}
+	if status := socks5Auth(t, conn, User, testToken); status != 0 {
+		t.Fatalf("authentication failed with status %d", status)
+	}
+	if code := socks5Request(t, conn, "wiki", 80); code != 0 {
+		t.Fatalf("CONNECT reply code %d, want 0", code)
+	}
+	// Consume the remaining IPv4 bound address and port.
+	if _, err := io.ReadFull(conn, make([]byte, 6)); err != nil {
+		t.Fatalf("reading the bound address: %v", err)
+	}
+	return conn.(*net.TCPConn)
+}
+
+// Since Tailscale 1.106 the SOCKS relay waits for both directions and forwards
+// an EOF as a half-close. A response that ends when the server closes (plain
+// HTTP without a length) must still end for the browser, which keeps its own
+// side open while it waits.
+func TestSOCKSForwardsTheServersCloseToTheClient(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				io.WriteString(c, "bye")
+			}()
+		}
+	}()
+
+	d := &recordingDialer{target: ln.Addr().String()}
+	p, err := start(d.dial, testToken)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer p.Close()
+
+	conn := socksTunnel(t, p)
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("the server closed its side, but the client never saw the end of the response: %v (read %q)", err, got)
+	}
+	if string(got) != "bye" {
+		t.Errorf("the tunnel delivered %q, want %q", got, "bye")
+	}
+}
+
+// The other direction: a client that finishes sending must not cut off the
+// reply the server writes after seeing that EOF.
+func TestSOCKSKeepsTheReplyAfterTheClientFinishesSending(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				body, _ := io.ReadAll(c)
+				// Outlast the relay noticing the client's EOF.
+				time.Sleep(200 * time.Millisecond)
+				fmt.Fprintf(c, "got %s", body)
+			}()
+		}
+	}()
+
+	d := &recordingDialer{target: ln.Addr().String()}
+	p, err := start(d.dial, testToken)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer p.Close()
+
+	conn := socksTunnel(t, p)
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "ping"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("reading the reply after finishing the request: %v (read %q)", err, got)
+	}
+	if string(got) != "got ping" {
+		t.Errorf("the tunnel delivered %q, want %q", got, "got ping")
+	}
+}

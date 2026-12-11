@@ -1,6 +1,6 @@
 # Accounts
 
-A Tailtab node can hold several Tailscale accounts and switch between them without logging in again. This is Tailscale's own *login profiles* feature, exposed in the popup: each account keeps its own node key, its own tailnet and its own state, all inside the one state directory for the browser profile.
+A Tailtab node can hold several Tailscale accounts and switch between them without logging in again. To use two accounts at the same time in one window, give a [container](containers.md) its own node instead. This is Tailscale's own *login profiles* feature, exposed in the popup: each account keeps its own node key, its own tailnet and its own state, all inside the one state directory for the browser profile.
 
 ## In the popup
 
@@ -13,9 +13,9 @@ A node that has never completed a login has no accounts yet; the switcher then o
 
 ## What a switch does
 
-Tailscale resets the node's preferences when it switches profiles, and `tsnet` only applies Tailtab's own preferences once, at start. After every switch, and after every logout, Tailtab puts them back before the next login request: the device name and the "want running" flag. Without that, a re-login would register the node under the machine's operating-system hostname.
+Tailscale resets the node's preferences when it switches profiles, and `tsnet` only applies Tailtab's own preferences once, at start. After every switch, and after every logout, Tailtab puts them back before the next login request: the device name, the "want running" flag, and subnet-route acceptance. Without that, a re-login would register the node under the machine's operating-system hostname. Each account's saved exit-node selection is restored on activation too, and remains selected-but-inactive until the node confirms it is carrying traffic.
 
-Everything belonging to the old account is cleared from the status the moment a switch starts: its tailnet, device name, address, peers, exit nodes and any pending login URL. What the new account has arrives from the bus as it comes up.
+Everything belonging to the old account is cleared from the status the moment a switch starts: its tailnet, device name, address, peers, exit nodes and any pending login URL. The host reports **Starting** while the change is in flight, so the browser parks its last confirmed routing rules rather than going direct. What the new account has arrives from the bus as it comes up; its saved exit-node intent is included before **Running** is reported. Account metadata read during the switch cannot validate the new account. If the post-switch profile read fails, routing stays paused; the browser's heartbeat retries the read without requiring another control-plane event.
 
 ## Removing an account
 
@@ -28,7 +28,7 @@ Tailtab talks to Tailscale's coordination server by default. A self-hosted one s
 The server is chosen **per browser profile, at the first login**, and pinned from then on in the node's state directory. The reason is a `tsnet` property: it rewrites the active account's preferences, coordination server included, on every start, so Tailtab has to pass the same server every time or an account would be silently repointed. Consequences:
 
 - The setting applies to a browser profile that has not logged in yet. Change it before the first login, or in a fresh browser profile.
-- Every account in one browser profile uses that profile's server. *Add account…* against a different server is refused with a message saying so; use another browser profile for it.
+- Every account in one browser profile uses that profile's server. *Add account…* against a different server is refused with a message saying so; use another browser profile for it. A temporarily empty account list after monitoring loss does not unlock the pin: the host checks persisted state and remembers accounts already observed. Unreadable or malformed state is not treated as an empty store.
 - If the setting differs from what the profile is pinned to, the popup says so in its warnings rather than applying it.
 - The popup shows a **Control server** line whenever the active account is not on Tailscale's.
 

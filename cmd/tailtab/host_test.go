@@ -54,7 +54,9 @@ func (f *fakeBackend) Init(profileID, browser, controlURL string) error {
 	return nil
 }
 
-func (f *fakeBackend) Status() *nm.Event {
+func (f *fakeBackend) RefreshStatus() {}
+
+func (f *fakeBackend) PrepareStatus() *nm.Event {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	ev := nm.StatusEvent()

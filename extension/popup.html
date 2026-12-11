@@ -78,6 +78,11 @@
       .actions { display: flex; gap: 8px; margin-top: 10px; }
       .btn { font-size: 13px; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); }
       .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      #sessionsec .row:first-child { padding-top: 0; }
+      #sessionname { font: inherit; font-size: 13px; color: var(--ink); background-color: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; width: 60%; min-width: 0; }
+      #sessionname::placeholder { color: var(--muted); }
+      #sessionhint { color: var(--muted); font-size: 12.5px; margin: 6px 0 0; }
+      #sessionnote { color: var(--warn); font-size: 12.5px; margin: 6px 0 0; }
 
       .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 5px 0; }
       .row .k { color: var(--muted); font-size: 12.5px; flex: none; }
@@ -121,6 +126,23 @@
       </button>
       <button id="toggle" role="switch" aria-checked="false" title="Connect or disconnect"></button>
       <div id="accountmenu" role="menu" hidden></div>
+    </div>
+
+    <div class="sec" id="sessionsec" hidden>
+      <div class="row" id="sessionrow">
+        <label class="k" for="session">Node for</label>
+        <select id="session"></select>
+      </div>
+      <div class="row" id="addrow" hidden>
+        <label class="k" for="sessionname">This container</label>
+        <input id="sessionname" type="text" maxlength="32" placeholder="Name, e.g. Work" autocomplete="off" />
+      </div>
+      <div class="actions" id="sessionactions">
+        <button id="addsession" class="btn" hidden>Give this container its own node</button>
+        <button id="removesession" class="btn" hidden>Remove this container’s node</button>
+      </div>
+      <p id="sessionhint" hidden></p>
+      <p id="sessionnote" hidden></p>
     </div>
 
     <div class="sec">

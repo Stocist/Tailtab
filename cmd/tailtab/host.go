@@ -13,12 +13,30 @@ import (
 	"github.com/Stocist/tailtab/internal/nm"
 	"github.com/Stocist/tailtab/internal/node"
 	"github.com/Stocist/tailtab/internal/proxy"
+	"tailscale.com/tsnet"
 )
+
+// nodeRuntime permits deterministic status-delivery tests without a control server.
+type nodeRuntime interface {
+	Start(profileID, browser, controlURL string) error
+	TSNet() *tsnet.Server
+	Status() node.Status
+	RefreshStatus()
+	SetWantRunning(bool) error
+	SetExitNode(string) error
+	Logout() error
+	SwitchAccount(string) error
+	AddAccount(string) error
+	Close() error
+}
 
 type nodeBackend struct {
 	h     *host
-	node  *node.Node
+	node  nodeRuntime
 	proxy *proxy.Server
+
+	// Protected by h.publishMu, along with guard application and frame writes.
+	appliedStatus node.Status
 }
 
 func (b *nodeBackend) Init(profileID, browser, controlURL string) error {
@@ -30,30 +48,40 @@ func (b *nodeBackend) Init(profileID, browser, controlURL string) error {
 	if err != nil {
 		return err
 	}
-	b.h.mu.Lock()
-	b.proxy = p
-	b.h.proxyPort = p.Port()
-	b.h.mu.Unlock()
-	// The bus may report routing state before the proxy is assigned.
-	st := b.node.Status()
-	p.SetMagicDNSSuffix(st.Tailnet)
-	p.SetExitActive(st.ExitNodeActive)
+	b.installProxy(p)
 	log.Printf("proxy listening on 127.0.0.1:%d", p.Port())
 	return nil
 }
 
-// statusChanged updates guard state before notifying the extension. Keeping
-// this out of Status avoids mutating routing as a read side effect.
-func (b *nodeBackend) statusChanged(st node.Status) {
+// installProxy seeds the listener under the same publication lock as callbacks
+// and command replies. No status frame can describe an unseeded guard.
+func (b *nodeBackend) installProxy(p *proxy.Server) {
+	b.h.publishMu.Lock()
+	defer b.h.publishMu.Unlock()
 	b.h.mu.Lock()
-	p := b.proxy
+	b.proxy = p
+	b.h.proxyPort = p.Port()
 	b.h.mu.Unlock()
-	// SetMagicDNSSuffix validates the control-provided suffix; nil is safe here.
-	p.SetMagicDNSSuffix(st.Tailnet)
-	// Widen only for an active exit node; selected but offline fails closed.
-	p.SetExitActive(st.ExitNodeActive)
-	p.SetSubnetRoutes(parseRoutes(st.SubnetRoutes))
-	b.h.pushStatus()
+	b.PrepareStatus()
+}
+
+// prepareStatusLocked selects one monotonic snapshot, atomically applies its
+// guard, and builds its event. The caller holds h.publishMu through the write.
+func (b *nodeBackend) prepareStatusLocked(st node.Status) *nm.Event {
+	if latest := b.node.Status(); latest.Revision >= st.Revision {
+		st = latest
+	}
+	if st.Revision < b.appliedStatus.Revision {
+		st = b.appliedStatus
+	}
+	b.proxy.SetRouting(st.Tailnet, st.ExitNodeActive, parseRoutes(st.SubnetRoutes), st.State == "Running")
+	b.appliedStatus = st
+	return statusEvent(st)
+}
+
+func (b *nodeBackend) statusChanged(st node.Status) {
+	// Early callbacks still seed guard intent, but cannot emit pre-init frames.
+	b.h.publishStatus(func() *nm.Event { return b.prepareStatusLocked(st) }, true)
 }
 
 // Browser names cross into a control-plane DNS label and must stay bounded.
@@ -70,8 +98,13 @@ func parseRoutes(cidrs []string) []netip.Prefix {
 	return out
 }
 
-func (b *nodeBackend) Status() *nm.Event {
-	st := b.node.Status()
+// PrepareStatus is called only by the host's ordered publication path. Command
+// replies must apply the same snapshot they report, just like callbacks do.
+func (b *nodeBackend) PrepareStatus() *nm.Event {
+	return b.prepareStatusLocked(node.Status{}) // No callback hint: sample the node once.
+}
+
+func statusEvent(st node.Status) *nm.Event {
 	ev := nm.StatusEvent()
 	ev.State = st.State
 	ev.AuthURL = st.AuthURL
@@ -104,6 +137,8 @@ func (b *nodeBackend) Status() *nm.Event {
 	return ev
 }
 
+func (b *nodeBackend) RefreshStatus() { b.node.RefreshStatus() }
+
 func (b *nodeBackend) SetWantRunning(up bool) error  { return b.node.SetWantRunning(up) }
 func (b *nodeBackend) SetExitNode(id string) error   { return b.node.SetExitNode(id) }
 func (b *nodeBackend) Logout() error                 { return b.node.Logout() }
@@ -122,7 +157,9 @@ func (b *nodeBackend) Close() error {
 // backend isolates the message loop from tsnet for tests.
 type backend interface {
 	Init(profileID, browser, controlURL string) error
-	Status() *nm.Event
+	// PrepareStatus runs under host.publishMu, before the matching frame write.
+	PrepareStatus() *nm.Event
+	RefreshStatus()
 	SetWantRunning(up bool) error
 	SetExitNode(id string) error
 	Logout() error
@@ -134,6 +171,10 @@ type backend interface {
 type host struct {
 	codec *nm.Codec
 
+	// Lock order: publishMu -> mu / node mutex / proxy mutex -> codec writer.
+	// Never wait for publishMu while holding mu, or call a backend command
+	// under publishMu (commands can synchronously deliver a status callback).
+	publishMu sync.Mutex
 	mu        sync.Mutex
 	be        backend
 	initTried bool
@@ -204,6 +245,13 @@ func (h *host) handle(req *nm.Request) error {
 	case nm.CmdInit:
 		return h.handleInit(req)
 	case nm.CmdStatus:
+		h.mu.Lock()
+		be, ready := h.be, h.initOK
+		h.mu.Unlock()
+		// LocalAPI reads can emit callbacks; never hold publishMu here.
+		if ready && be != nil {
+			be.RefreshStatus()
+		}
 		h.sendStatus()
 		return nil
 	case nm.CmdUp:
@@ -273,10 +321,12 @@ func (h *host) handleInit(req *nm.Request) error {
 	}
 	// Mark init done before its reply so later bus pushes cannot race ahead.
 	defer func() {
+		h.publishMu.Lock()
+		defer h.publishMu.Unlock()
 		h.mu.Lock()
 		h.initDone = true
 		h.mu.Unlock()
-		h.sendStatus()
+		h.publishStatusLocked(nil, false)
 	}()
 	if err := be.Init(req.ProfileID, req.Browser, req.ControlURL); err != nil {
 		// A host without a node must fail rather than remain unusable.
@@ -291,26 +341,41 @@ func (h *host) handleInit(req *nm.Request) error {
 	return nil
 }
 
-// pushStatus drops bus callbacks that race Init, keeping the init reply first.
+// pushStatus drops bus pushes that race Init, keeping the init reply first.
 func (h *host) pushStatus() {
-	h.mu.Lock()
-	ready := h.initDone
-	h.mu.Unlock()
-	if !ready {
-		return
-	}
-	h.sendStatus()
+	h.publishStatus(nil, true)
 }
 
 func (h *host) sendStatus() {
+	h.publishStatus(nil, false)
+}
+
+// All status sources share this critical section: snapshot selection, guard
+// application, event construction, and the complete framed write. The codec's
+// own lock prevents byte interleaving, but cannot order prebuilt snapshots.
+func (h *host) publishStatus(prepare func() *nm.Event, unsolicited bool) {
+	h.publishMu.Lock()
+	defer h.publishMu.Unlock()
+	h.publishStatusLocked(prepare, unsolicited)
+}
+
+func (h *host) publishStatusLocked(prepare func() *nm.Event, unsolicited bool) {
 	h.mu.Lock()
-	be, ok := h.be, h.initOK
+	be, ok, ready := h.be, h.initOK, h.initDone
 	h.mu.Unlock()
 
-	ev := nm.StatusEvent()
-	if ok && be != nil {
-		ev = be.Status()
-	} else {
+	var ev *nm.Event
+	if prepare != nil {
+		ev = prepare() // Early callbacks still apply guard state during Init.
+	}
+	if unsolicited && !ready {
+		return
+	}
+	if ok && ev == nil && be != nil {
+		ev = be.PrepareStatus()
+	}
+	if !ok || ev == nil {
+		ev = nm.StatusEvent()
 		ev.State = "NoState"
 	}
 	h.mu.Lock()

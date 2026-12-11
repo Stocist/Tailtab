@@ -12,8 +12,8 @@
   <a href="https://chromewebstore.google.com/detail/tailtab/imfnmecfhbbgjbfnkdplclbofbkmihdp"><img alt="Chrome Web Store" src="https://img.shields.io/chrome-web-store/v/imfnmecfhbbgjbfnkdplclbofbkmihdp?label=Chrome%20Web%20Store&color=4285f4"></a>
   <a href="https://addons.mozilla.org/firefox/addon/tailtab/"><img alt="Firefox Add-ons" src="https://img.shields.io/amo/v/tailtab?label=Firefox%20Add-ons&color=ff7139"></a>
   <a href="LICENSE"><img alt="License: BSD-3-Clause" src="https://img.shields.io/badge/license-BSD--3--Clause-8085b3"></a>
-  <img alt="Go 1.27" src="https://img.shields.io/badge/go-1.27-00a378">
-  <img alt="tailscale.com v1.102.3" src="https://img.shields.io/badge/tailscale.com-v1.102.3-00a378">
+  <img alt="Go 1.27.4+" src="https://img.shields.io/badge/go-1.27.4%2B-00a378">
+  <img alt="tailscale.com v1.106.4" src="https://img.shields.io/badge/tailscale.com-v1.106.4-00a378">
   <img alt="Platform: macOS · Windows · Edge · Zen" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows%20%C2%B7%20Edge%20%C2%B7%20Zen-595f72">
   <img alt="Status: beta" src="https://img.shields.io/badge/status-beta-ee7b30">
 </p>
@@ -29,6 +29,8 @@
 - **One node per browser profile.** Every profile gets its own machine on the tailnet, named `<host>-tailtab-<browser>`, with its own key and state. Nothing else on the computer gets touched.
 
 - **Split tunnel by default.** Only tailnet traffic goes through Tailtab. That includes MagicDNS names, `*.ts.net`, your tailnet's own suffix, the `100.64.0.0/10` / `fd7a:115c:a1e0::/48` ranges, and any subnet a peer routes for the tailnet. Everything else goes out normally, so regular browsing does not depend on Tailtab being connected.
+
+- **One node per container, if you want it.** On Firefox and Zen, a container (a Zen Space's profile) can have a node of its own, so work tabs and personal tabs can sit on different tailnets in one window.
 
 - **Exit nodes per profile.** You can pick an exit node for one browser profile and send that profile's web traffic through it while the rest of the machine carries on normally. If that exit node disappears, Tailtab blocks the traffic instead of silently letting it leak out directly.
 
@@ -90,7 +92,7 @@ The host binary is not notarised or code-signed yet, so macOS may need a right-c
 
 ## Build from source
 
-You will need Go 1.27, Node 22, and either Microsoft Edge or Zen.
+You will need Go 1.27.4 or newer, Node 22, and either Microsoft Edge or Zen.
 
 ```sh
 git clone https://github.com/Stocist/Tailtab.git && cd Tailtab
@@ -153,6 +155,9 @@ That is basically the idea.
 - **Accounts** ([docs/accounts.md](docs/accounts.md))  
   The header doubles as the account switcher. *Add account…* starts a login for another Tailscale account without replacing the current one. Each account keeps its own node key, state and tailnet.
 
+- **Containers** ([docs/containers.md](docs/containers.md))  
+  On Firefox and Zen, the popup follows the tab's container. Give a container its own node and its tabs use that node's account, tailnet and exit node. Every other tab is unchanged.
+
 - **Exit nodes** ([docs/exit-nodes.md](docs/exit-nodes.md))  
   The picker shows the exit nodes available on the current tailnet. Once one is selected, public traffic from that browser profile goes through it while loopback and private ranges stay local.
 
@@ -189,6 +194,7 @@ Tailtab is in beta. I daily drive it on macOS with Edge and Zen.
 - [x] One-step install scripts
 - [x] Firefox host tested
 - [x] Chrome Web Store and Firefox Add-ons listings
+- [ ] A node per container on Firefox and Zen (built, not yet tested in a real browser)
 - [ ] Proper Chrome testing
 - [ ] Edge Add-ons listing
 

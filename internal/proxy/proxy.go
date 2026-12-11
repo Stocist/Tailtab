@@ -27,6 +27,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Stocist/tailtab/internal/routing"
+
 	"tailscale.com/net/proxymux"
 	"tailscale.com/net/socks5"
 	"tailscale.com/tsnet"
@@ -239,16 +241,8 @@ func usableRoute(r netip.Prefix) bool {
 
 var numericHost = regexp.MustCompile(`^([0-9]+|0x[0-9a-f]+)$`)
 
-var magicDNSSuffixRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
-
 // Coordination servers provide this suffix, which widens split-tunnel routing.
-// Require a full lowercase DNS name and reject public parents such as ts.net.
-func validMagicDNSSuffix(s string) bool {
-	if s == "" || len(s) > 253 || s == "ts.net" {
-		return false
-	}
-	return magicDNSSuffixRE.MatchString(s)
-}
+func validMagicDNSSuffix(s string) bool { return routing.ValidSuffix(s) }
 
 func hostOnly(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
@@ -267,8 +261,9 @@ func (s *Server) guard(dial DialFunc) DialFunc {
 	}
 }
 
-// UserDial fails before login instead of blocking in Server.Dial. Hostnames stay
-// unresolved until UserDial so MagicDNS remains authoritative.
+// Resolve with Tailscale's documented UserDialPlan, validate the resolved IP,
+// then dial only the userspace netstack. UserDial itself can fall back to the OS
+// if a route disappears between planning and dialing; this proxy must not.
 func dialTailnet(ts *tsnet.Server, allow func(string) error) DialFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		// Recheck policy at the function that reaches the network.
@@ -283,7 +278,7 @@ func dialTailnet(ts *tsnet.Server, allow func(string) error) DialFunc {
 		if !ok {
 			return nil, errors.New("tailtab: the node has no dialer yet")
 		}
-		return d.UserDial(ctx, network, addr)
+		return dialThroughNetstack(ctx, d, network, addr, allow)
 	}
 }
 
@@ -301,7 +296,23 @@ type Server struct {
 	badSuffix string
 	// Widen only for a selected, online exit node; all other states fail closed.
 	exitActive bool
+	paused     bool // No new dials while identity/monitoring/node state is unconfirmed.
 	routes     []netip.Prefix
+}
+
+// SetRouting publishes a complete guard snapshot atomically. Native status
+// publication uses this rather than exposing intermediate setter combinations
+// to serving goroutines. The caller retains ownership of routes.
+func (s *Server) SetRouting(suffix string, exitActive bool, routes []netip.Prefix, ready bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setMagicDNSSuffixLocked(suffix)
+	s.exitActive = exitActive && ready
+	s.paused = !ready
+	s.routes = slices.Clone(routes)
 }
 
 // SetSubnetRoutes replaces the routed subnets the guard allows.
@@ -345,11 +356,18 @@ func (s *Server) ExitActive() bool {
 }
 
 func (s *Server) allow(host string) error {
-	routes := s.SubnetRoutes()
-	if s.ExitActive() {
+	s.mu.Lock()
+	suffix, exitActive, routes, paused := s.suffix, s.exitActive, s.routes, s.paused
+	s.mu.Unlock()
+	if paused {
+		return errors.New("tailtab: node routing is not ready")
+	}
+	// Setters replace a cloned slice; this snapshot remains immutable after
+	// unlocking and cannot mix routes from one revision with another's mode.
+	if exitActive {
 		return allowExitHost(host, routes)
 	}
-	return allowTailnetHost(host, s.MagicDNSSuffix(), routes)
+	return allowTailnetHost(host, suffix, routes)
 }
 
 // SetMagicDNSSuffix updates the trusted custom-domain routing boundary.
@@ -357,20 +375,22 @@ func (s *Server) SetMagicDNSSuffix(suffix string) {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setMagicDNSSuffixLocked(suffix)
+}
+
+func (s *Server) setMagicDNSSuffixLocked(suffix string) {
 	clean := strings.Trim(suffix, ".")
 	if clean != "" && !validMagicDNSSuffix(clean) {
-		s.mu.Lock()
 		firstTime := s.badSuffix != clean
 		// Drop the previous suffix too, returning to the fail-closed base rules.
 		s.suffix, s.badSuffix = "", clean
-		s.mu.Unlock()
 		if firstTime {
 			log.Printf("ignoring the MagicDNS suffix %q: it is not a tailnet domain", clean)
 		}
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.suffix, s.badSuffix = clean, ""
 }
 
@@ -389,7 +409,7 @@ func (s *Server) MagicDNSSuffix() string {
 // browser at a stable port once; connections simply fail until the node is
 // running.
 func Start(ts *tsnet.Server, token string) (*Server, error) {
-	s := &Server{token: token}
+	s := &Server{token: token, paused: true}
 	if err := s.serve(dialTailnet(ts, s.allow)); err != nil {
 		return nil, err
 	}
@@ -431,7 +451,7 @@ func (s *Server) serve(dial DialFunc) error {
 	}()
 	go func() {
 		// Zen supports RFC 1929 credentials; Chromium does not and uses HTTP 407.
-		// The upstream SOCKS comparison is not constant-time; HTTP auth below is.
+		// Both comparisons are constant-time (upstream SOCKS since Tailscale 1.106).
 		ss := &socks5.Server{
 			Logf:     logger.WithPrefix(log.Printf, "socks5: "),
 			Dialer:   s.dial,
@@ -475,6 +495,33 @@ func (c *socksConn) Write(b []byte) (int, error) {
 		_ = c.Conn.SetDeadline(time.Time{})
 	}
 	return c.Conn.Write(b)
+}
+
+// halfCloser is what Tailscale's SOCKS relay looks for on both ends of a tunnel.
+type halfCloser interface {
+	CloseRead() error
+	CloseWrite() error
+}
+
+// CloseWrite forwards the server's EOF to the browser. Since Tailscale 1.106
+// the relay waits for both directions and signals the end of one by
+// half-closing its destination; a wrapper that hid this would leave the
+// browser waiting forever on a response that ends when the server closes.
+// Without half-close support underneath, close outright, as the relay did
+// before 1.106.
+func (c *socksConn) CloseWrite() error {
+	if hc, ok := c.Conn.(halfCloser); ok {
+		return hc.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+// CloseRead completes the half-close interface the relay requires.
+func (c *socksConn) CloseRead() error {
+	if hc, ok := c.Conn.(halfCloser); ok {
+		return hc.CloseRead()
+	}
+	return nil
 }
 
 // Port returns the bound TCP port.

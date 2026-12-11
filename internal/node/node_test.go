@@ -863,6 +863,296 @@ func TestExitNodeSelectionIsRememberedPerAccount(t *testing.T) {
 	}
 }
 
+func TestSavedExitIntentIsPublishedBeforeRunning(t *testing.T) {
+	for _, offered := range []bool{false, true} {
+		name := "absent"
+		if offered {
+			name = "offered"
+		}
+		t.Run(name, func(t *testing.T) {
+			n, _, seen := newTestNode(t)
+			n.dir = t.TempDir()
+			if err := writeStateFile(n.dir, exitNodeFileFor("pA"), "nodeA"); err != nil {
+				t.Fatal(err)
+			}
+			n.readProfiles = func(context.Context) (ipn.LoginProfile, []ipn.LoginProfile, error) {
+				p := ipn.LoginProfile{ID: "pA"}
+				return p, []ipn.LoginProfile{p}, nil
+			}
+			s := &ipnstate.Status{BackendState: "Running"}
+			if offered {
+				s.Peer = map[key.NodePublic]*ipnstate.PeerStatus{
+					key.NewNode().Public(): exitPeer("nodeA", "server", true, true),
+				}
+			}
+			n.readStatus = func(context.Context) (*ipnstate.Status, error) { return s, nil }
+			edits := 0
+			n.editPrefs = func(_ context.Context, mp *ipn.MaskedPrefs) (*ipn.Prefs, error) {
+				edits++
+				if st := n.Status(); st.ExitNode != "nodeA" || st.ExitNodeActive {
+					t.Fatalf("before prefs restoration, status = %+v; saved intent must already be selected but inactive", st)
+				}
+				return &mp.Prefs, nil
+			}
+			// State arrives before LocalAPI has reported the active account.
+			n.apply(context.Background(), state(ipn.Running))
+			for _, st := range *seen {
+				if st.State == "Running" && st.ExitNode != "nodeA" {
+					t.Fatalf("published Running without the saved exit intent: %+v", st)
+				}
+			}
+			st := n.Status()
+			if st.State != "Running" || st.ExitNode != "nodeA" || st.ExitNodeActive {
+				t.Fatalf("status = %+v; a missing or not-yet-restored node must stay selected and inactive", st)
+			}
+			wantEdits := 0
+			if offered {
+				wantEdits = 1
+			}
+			if edits != wantEdits {
+				t.Fatalf("prefs edits = %d, want %d; restore only a node this tailnet offers", edits, wantEdits)
+			}
+		})
+	}
+}
+
+func TestUnknownActiveAccountKeepsRunningParked(t *testing.T) {
+	n, _, seen := newTestNode(t)
+	n.dir = t.TempDir()
+	if err := writeStateFile(n.dir, exitNodeFileFor("pA"), "nodeA"); err != nil {
+		t.Fatal(err)
+	}
+	n.readStatus = func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{BackendState: "Running"}, nil
+	}
+	n.readProfiles = func(context.Context) (ipn.LoginProfile, []ipn.LoginProfile, error) {
+		return ipn.LoginProfile{}, nil, context.DeadlineExceeded
+	}
+	n.apply(context.Background(), state(ipn.Running))
+	if st := n.Status(); st.State != "Starting" {
+		t.Fatalf("status = %+v; an unknown account must not disable the inherited kill switch", st)
+	}
+	for _, st := range *seen {
+		if st.State == "Running" {
+			t.Fatalf("published Running before identifying the account: %+v", st)
+		}
+	}
+	n.readProfiles = func(context.Context) (ipn.LoginProfile, []ipn.LoginProfile, error) {
+		p := ipn.LoginProfile{ID: "pA"}
+		return p, []ipn.LoginProfile{p}, nil
+	}
+	n.refresh(context.Background())
+	if st := n.Status(); st.State != "Running" || st.ExitNode != "nodeA" || st.ExitNodeActive {
+		t.Fatalf("after identifying the account: %+v", st)
+	}
+}
+
+func TestSavedExitIntentSurvivesEmptyPrefsUntilConfirmedActive(t *testing.T) {
+	n, _, seen := newTestNode(t)
+	n.dir = t.TempDir()
+	n.st.Accounts = []Account{{ID: "pA", Active: true}}
+	if err := writeStateFile(n.dir, exitNodeFileFor("pA"), "nodeA"); err != nil {
+		t.Fatal(err)
+	}
+	s := &ipnstate.Status{BackendState: "Running"}
+	n.readStatus = func(context.Context) (*ipnstate.Status, error) { return s, nil }
+	edits := 0
+	n.editPrefs = func(_ context.Context, mp *ipn.MaskedPrefs) (*ipn.Prefs, error) {
+		edits++
+		return &mp.Prefs, nil
+	}
+	n.refresh(context.Background())
+	if edits != 0 || n.Status().ExitNode != "nodeA" {
+		t.Fatal("a missing offer must remain selected without touching the backend")
+	}
+	s.Peer = map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): exitPeer("nodeA", "server", true, true)}
+	n.refresh(context.Background())
+	if edits != 1 {
+		t.Fatalf("edits = %d after the offer arrived, want 1", edits)
+	}
+	empty := (&ipn.Prefs{}).View()
+	n.apply(context.Background(), ipn.Notify{Prefs: &empty})
+	if st := n.Status(); st.ExitNode != "nodeA" || st.ExitNodeActive {
+		t.Fatalf("empty prefs erased the pending selection: %+v", st)
+	}
+	for _, st := range *seen {
+		if st.State == "Running" && st.ExitNode != "nodeA" {
+			t.Fatalf("a transient status opened direct traffic: %+v", st)
+		}
+	}
+	// A different online exit node does not confirm this selected node.
+	s.ExitNodeStatus = &ipnstate.ExitNodeStatus{ID: "nodeB", Online: true}
+	n.refresh(context.Background())
+	if n.Status().ExitNodeActive {
+		t.Fatal("another node's online status widened the proxy guard")
+	}
+	s.ExitNodeStatus = &ipnstate.ExitNodeStatus{ID: "nodeA", Online: true}
+	selected := (&ipn.Prefs{ExitNodeID: "nodeA"}).View()
+	n.apply(context.Background(), ipn.Notify{Prefs: &selected})
+	if st := n.Status(); st.ExitNode != "nodeA" || !st.ExitNodeActive {
+		t.Fatalf("confirmed exit-node status was not applied: %+v", st)
+	}
+}
+
+func TestFailedExitRestorationRetriesWithoutDroppingIntent(t *testing.T) {
+	n, _, _ := newTestNode(t)
+	n.dir = t.TempDir()
+	n.st.Accounts = []Account{{ID: "pA", Active: true}}
+	if err := writeStateFile(n.dir, exitNodeFileFor("pA"), "nodeA"); err != nil {
+		t.Fatal(err)
+	}
+	n.readStatus = func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{BackendState: "Running", Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			key.NewNode().Public(): exitPeer("nodeA", "server", true, true),
+		}}, nil
+	}
+	edits := 0
+	n.editPrefs = func(_ context.Context, mp *ipn.MaskedPrefs) (*ipn.Prefs, error) {
+		edits++
+		if edits == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return &mp.Prefs, nil
+	}
+	n.refresh(context.Background())
+	if n.exitRestored["pA"] || n.Status().ExitNode != "nodeA" || n.Status().ExitNodeActive {
+		t.Fatal("a failed restore was consumed or lost its fail-closed intent")
+	}
+	n.refresh(context.Background())
+	n.refresh(context.Background())
+	if edits != 2 || !n.exitRestored["pA"] {
+		t.Fatalf("edits = %d, restored = %v; retry once successfully, then stop", edits, n.exitRestored)
+	}
+}
+
+func TestClearingSavedExitIntentCannotBeUndoneByDelayedRestore(t *testing.T) {
+	n, _, _ := newTestNode(t)
+	n.dir = t.TempDir()
+	n.st = Status{State: "Running", ExitNode: "nodeA", Accounts: []Account{{ID: "pA", Active: true}}}
+	if err := writeStateFile(n.dir, exitNodeFileFor("pA"), "nodeA"); err != nil {
+		t.Fatal(err)
+	}
+	var edits []string
+	n.editPrefs = func(_ context.Context, mp *ipn.MaskedPrefs) (*ipn.Prefs, error) {
+		edits = append(edits, string(mp.Prefs.ExitNodeID))
+		// Simulate the empty preference event arriving before persistence.
+		n.update(func(st *Status) { st.ExitNode = "" })
+		if n.Status().ExitNode != "nodeA" {
+			t.Fatal("an unconfirmed persistence transition dropped the old selection")
+		}
+		return &mp.Prefs, nil
+	}
+	if err := n.SetExitNode(""); err != nil {
+		t.Fatal(err)
+	}
+	// This restore was queued before the user chose None.
+	n.restoreExitNode(context.Background(), "pA", "nodeA")
+	n.update(func(st *Status) { st.ExitNode = "" })
+	if n.Status().ExitNode != "" || readStateFile(n.dir, exitNodeFileFor("pA")) != "" || len(edits) != 1 {
+		t.Fatalf("None was undone: status = %+v, edits = %v", n.Status(), edits)
+	}
+}
+
+func TestFailedClearKeepsSavedExitIntent(t *testing.T) {
+	n, _, _ := newTestNode(t)
+	n.dir = t.TempDir()
+	n.st = Status{State: "Running", ExitNode: "nodeA", Accounts: []Account{{ID: "pA", Active: true}}}
+	if err := writeStateFile(n.dir, exitNodeFileFor("pA"), "nodeA"); err != nil {
+		t.Fatal(err)
+	}
+	n.editPrefs = func(context.Context, *ipn.MaskedPrefs) (*ipn.Prefs, error) { return nil, context.DeadlineExceeded }
+	if err := n.SetExitNode(""); err == nil {
+		t.Fatal("a failed prefs edit was reported as success")
+	}
+	n.update(func(st *Status) { st.ExitNode = "" })
+	if n.Status().ExitNode != "nodeA" || readStateFile(n.dir, exitNodeFileFor("pA")) != "nodeA" {
+		t.Fatal("a failed clear disabled the saved kill switch")
+	}
+}
+
+func TestAddAccountRequestsLoginAfterInFlightNeedsLogin(t *testing.T) {
+	n, logins, _ := newTestNode(t)
+	n.hostname = "mac-tailtab-edge"
+	n.st = Status{State: "Running", Accounts: []Account{{ID: "pA", Active: true}}}
+	n.readStatus = func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{BackendState: "NeedsLogin"}, nil
+	}
+	n.readProfiles = func(context.Context) (ipn.LoginProfile, []ipn.LoginProfile, error) {
+		return ipn.LoginProfile{}, []ipn.LoginProfile{{ID: "pA"}}, nil
+	}
+	n.newProfile = func(ctx context.Context) error {
+		n.apply(ctx, state(ipn.NeedsLogin))
+		if n.Status().State != "Starting" || *logins != 0 {
+			t.Fatal("the new profile began routing or logging in before its prefs were restored")
+		}
+		return nil
+	}
+	n.editPrefs = func(_ context.Context, mp *ipn.MaskedPrefs) (*ipn.Prefs, error) { return &mp.Prefs, nil }
+	if err := n.AddAccount(""); err != nil {
+		t.Fatal(err)
+	}
+	if n.Status().State != "NeedsLogin" || *logins != 1 {
+		t.Fatalf("state = %s, logins = %d; login must begin without waiting for another bus event", n.Status().State, *logins)
+	}
+}
+
+func TestExitIntentIsRestoredOnEveryAccountActivation(t *testing.T) {
+	n, _, seen := newTestNode(t)
+	n.dir = t.TempDir()
+	n.hostname = "mac-tailtab-edge"
+	n.st = Status{State: "Running", ExitNode: "nodeA", Accounts: []Account{{ID: "pA", Active: true}, {ID: "pB"}}}
+	for account, id := range map[string]string{"pA": "nodeA", "pB": "nodeB"} {
+		if err := writeStateFile(n.dir, exitNodeFileFor(account), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current := ipn.ProfileID("pA")
+	n.readProfiles = func(context.Context) (ipn.LoginProfile, []ipn.LoginProfile, error) {
+		return ipn.LoginProfile{ID: current}, []ipn.LoginProfile{{ID: "pA"}, {ID: "pB"}}, nil
+	}
+	n.readStatus = func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{BackendState: "Running", Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			key.NewNode().Public(): exitPeer("nodeA", "serverA", true, true),
+			key.NewNode().Public(): exitPeer("nodeB", "serverB", true, true),
+		}}, nil
+	}
+	n.switchProfile = func(ctx context.Context, id ipn.ProfileID) error {
+		current = id
+		n.apply(ctx, state(ipn.Running)) // Bus activity while the switch is in flight.
+		if n.Status().State != "Starting" {
+			t.Fatal("in-flight account change prematurely reopened routing")
+		}
+		return nil
+	}
+	var restored []string
+	n.editPrefs = func(_ context.Context, mp *ipn.MaskedPrefs) (*ipn.Prefs, error) {
+		if mp.ExitNodeIDSet {
+			restored = append(restored, string(mp.Prefs.ExitNodeID))
+		}
+		return &mp.Prefs, nil
+	}
+	for _, id := range []string{"pB", "pA", "pB"} {
+		if err := n.SwitchAccount(id); err != nil {
+			t.Fatal(err)
+		}
+		want := "nodeA"
+		if id == "pB" {
+			want = "nodeB"
+		}
+		if st := n.Status(); st.State != "Running" || st.ExitNode != want {
+			t.Fatalf("after switch to %s: %+v", id, st)
+		}
+	}
+	if !slices.Equal(restored, []string{"nodeB", "nodeA", "nodeB"}) {
+		t.Fatalf("restored = %v; preferences reset on every activation, not only once per process", restored)
+	}
+	for _, st := range *seen {
+		if st.State == "Running" && st.ExitNode == "" {
+			t.Fatalf("account switch published an empty Running selection: %+v", st)
+		}
+	}
+}
+
 func TestStatusKeepsOurHostnameBeforeLogin(t *testing.T) {
 	st := &Status{Hostname: "laptop-tailtab-edge"}
 	applyIPNStatus(st, &ipnstate.Status{BackendState: "NeedsLogin", Self: &ipnstate.PeerStatus{HostName: "Laptop.local"}})
@@ -978,5 +1268,40 @@ func TestLoginIsRequestedWhenARefreshBringsNeedsLogin(t *testing.T) {
 	n.apply(ctx, ipn.Notify{Prefs: &prefs})
 	if *logins != 1 {
 		t.Errorf("%d login requests after the state notification, want still 1", *logins)
+	}
+}
+
+// Since Tailscale 1.106 the initial status of a bus subscription carries peers
+// only for peer-delta subscribers. Its missing peer map must not be published
+// as a tailnet without exit nodes, peers or subnet routes.
+func TestAPeerlessInitialStatusKeepsWhatTheFullReadLearned(t *testing.T) {
+	n, _, seen := newTestNode(t)
+	ctx := context.Background()
+	router := exitPeer("n1", "router", true, true)
+	routes := []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16")}
+	router.PrimaryRoutes = new(views.SliceOf(routes))
+	full := &ipnstate.Status{
+		BackendState: "Running",
+		Peer:         map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): router},
+	}
+	n.readStatus = func(context.Context) (*ipnstate.Status, error) { return full, nil }
+	n.RefreshStatus()
+	before := n.Status()
+	if len(before.ExitNodes) != 1 || len(before.Peers) != 1 || !slices.Equal(before.SubnetRoutes, []string{"10.42.0.0/16"}) {
+		t.Fatalf("the full read did not populate the status: %+v", before)
+	}
+
+	// The full read fails this time, so only the initial status applies.
+	n.readStatus = func(context.Context) (*ipnstate.Status, error) { return nil, context.DeadlineExceeded }
+	*seen = nil
+	n.apply(ctx, ipn.Notify{InitialStatus: &ipnstate.Status{BackendState: "Running"}})
+	after := n.Status()
+	if len(after.ExitNodes) != 1 || len(after.Peers) != 1 || !slices.Equal(after.SubnetRoutes, []string{"10.42.0.0/16"}) {
+		t.Errorf("a peerless initial status erased peer-derived state: %+v", after)
+	}
+	for _, st := range *seen {
+		if len(st.SubnetRoutes) == 0 || len(st.ExitNodes) == 0 {
+			t.Errorf("a status without routes or exit nodes was published: %+v", st)
+		}
 	}
 }

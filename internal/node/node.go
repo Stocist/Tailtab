@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -17,6 +18,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Stocist/tailtab/internal/routing"
+
+	"tailscale.com/atomicfile"
 	"tailscale.com/client/local"
 	"tailscale.com/health"
 	"tailscale.com/ipn"
@@ -62,6 +66,9 @@ type Peer struct {
 
 // Status is a snapshot of the node, shaped for the extension.
 type Status struct {
+	// Revision orders changed snapshots; callbacks can arrive out of order.
+	// This is host-internal metadata, not a native-messaging protocol field.
+	Revision uint64
 	// State passes ipn.State through so new states still reach the UI.
 	State   string
 	AuthURL string
@@ -86,7 +93,8 @@ type Status struct {
 	ControlURL string
 }
 
-// equal gates status notifications; omitted fields would suppress real changes.
+// equal gates status notifications; Revision is delivery metadata, not data.
+// Omitting any other field would suppress real changes.
 func (s Status) equal(o Status) bool {
 	return s.State == o.State &&
 		s.AuthURL == o.AuthURL &&
@@ -111,9 +119,13 @@ type Node struct {
 
 	cancel context.CancelFunc
 
-	mu sync.Mutex
-	ts *tsnet.Server
-	lc *local.Client
+	mu       sync.Mutex
+	revision uint64
+	// Serialize restoration with user selections and account changes so a
+	// delayed restore cannot undo None or apply an id to another account.
+	exitMu sync.Mutex
+	ts     *tsnet.Server
+	lc     *local.Client
 	// loginRequested prevents duplicate sessions during one NeedsLogin episode.
 	loginRequested bool
 	// loginWarning survives health and state notifications arriving out of order.
@@ -127,16 +139,31 @@ type Node struct {
 	readProfiles  func(context.Context) (ipn.LoginProfile, []ipn.LoginProfile, error)
 	switchProfile func(context.Context, ipn.ProfileID) error
 	newProfile    func(context.Context) error
+	openWatch     func(context.Context) (*local.IPNBusWatcher, error)
+	watchRetry    time.Duration // zero uses the production one-second minimum
+	watchFailure  string
 	// Logout resets this hostname preference, so reapply it before login.
 	hostname string
 	dir      string
 	// controlURL is pinned per browser profile to prevent account repointing.
 	controlURL string
-	notes      []string
-	// exitRestored limits restoration to once per account and process.
+	// Account metadata is transient; observing any account locks this pin for
+	// the lifetime of the node even if a later refresh clears the display list.
+	controlPinned bool
+	notes         []string
+	// exitRestored records successful restoration for the current activation.
 	exitRestored map[string]bool
-	started      bool
-	st           Status
+	// Confirmed per-account intent, including an explicit empty selection.
+	exitSelections map[string]string
+	// Discard LocalAPI reads that crossed a selection/account transition.
+	routingGeneration uint64
+	// Order overlapping LocalAPI reads within the same routing generation.
+	// A newer routing notification invalidates in-flight reads immediately,
+	// even if its callback delays starting the next refresh.
+	refreshSequence uint64
+	accountChanging bool
+	started         bool
+	st              Status
 }
 
 // New returns a Node that calls onChange whenever its status changes.
@@ -148,8 +175,9 @@ func New(onChange func(Status)) *Node {
 }
 
 const (
-	controlURLFile = "control-url"
-	exitNodeFile   = "exit-node"
+	controlURLFile     = "control-url"
+	exitNodeFile       = "exit-node"
+	exitStateReadError = "The saved exit-node selection could not be read; routing remains paused."
 )
 
 var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -194,30 +222,58 @@ func writeStateFile(dir, name, value string) error {
 		}
 		return nil
 	}
-	return os.WriteFile(p, []byte(value+"\n"), 0o600)
+	// Use the same staged, synced replacement as Tailscale's own file store.
+	// A failed write must never truncate the previous selection/control pin.
+	return atomicfile.WriteFile(p, []byte(value+"\n"), 0o600)
 }
 
 // defaultPin explicitly pins Tailscale's server before the first login.
 const defaultPin = "default"
 
 // hasAccounts detects whether changing an existing control-server pin is safe.
-func hasAccounts(dir string) bool {
+func hasAccounts(dir string) (bool, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "tailscaled.state"))
-	if err != nil {
-		return false
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	return strings.Contains(string(b), `"_profiles"`)
+	if err != nil {
+		return false, err
+	}
+	var state map[string]json.RawMessage
+	if err := json.Unmarshal(b, &state); err != nil {
+		return false, fmt.Errorf("decoding account state: %w", err)
+	}
+	if state == nil {
+		return false, errors.New("account state is not an object")
+	}
+	_, present := state["_profiles"]
+	return present, nil
 }
 
 // pinControlURL prevents existing accounts from moving between coordination
 // servers. A profile may change its pin only before its first login.
 func pinControlURL(dir, setting string) (effective, note string, err error) {
-	pinned := readStateFile(dir, controlURLFile)
+	data, readErr := os.ReadFile(filepath.Join(dir, controlURLFile))
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return "", "", fmt.Errorf("reading the coordination-server pin: %w", readErr)
+	}
+	pinned := strings.TrimSpace(string(data))
+	if readErr == nil && pinned == "" {
+		return "", "", errors.New("the coordination-server pin is empty; restore it before reconnecting")
+	}
 	want := setting
 	if want == "" {
 		want = defaultPin
 	}
-	if pinned != "" && pinned != want && hasAccounts(dir) {
+	accounts := false
+	if pinned != "" && pinned != want {
+		var err error
+		accounts, err = hasAccounts(dir)
+		if err != nil {
+			return "", "", fmt.Errorf("checking accounts before changing the coordination server: %w", err)
+		}
+	}
+	if pinned != "" && pinned != want && accounts {
 		shown := pinned
 		if shown == defaultPin {
 			shown = "Tailscale's coordination server"
@@ -343,6 +399,9 @@ func (n *Node) Start(profileID, browser, controlURL string) error {
 	n.readProfiles = lc.ProfileStatus
 	n.switchProfile = lc.SwitchProfile
 	n.newProfile = lc.SwitchToEmptyProfile
+	n.openWatch = func(ctx context.Context) (*local.IPNBusWatcher, error) {
+		return lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialStatus|ipn.NotifyInitialHealthState|ipn.NotifyInitialPrefs)
+	}
 	n.mu.Unlock()
 
 	// Enable subnet routes before the netmap arrives and surface failure to the UI.
@@ -353,11 +412,12 @@ func (n *Node) Start(profileID, browser, controlURL string) error {
 		n.mu.Unlock()
 	}
 
-	// InitialStatus replaces platform-specific NetMap notifications. Initial
+	// InitialStatus seeds the node's own state; since Tailscale 1.106 it carries
+	// no peers for this subscription, so apply reads those from LocalAPI. Initial
 	// health and prefs prevent missing pre-watch state; prefs remain authoritative
-	// when a selected exit node leaves the netmap. NotifyRateLimit is omitted
-	// because Tailscale rejects it when combined with NotifyInitialStatus.
-	w, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialStatus|ipn.NotifyInitialHealthState|ipn.NotifyInitialPrefs)
+	// when a selected exit node leaves the netmap. The NetMap and rate-limit bits
+	// are gone upstream and would be rejected.
+	w, err := n.openWatch(ctx)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("watching the IPN bus: %w", err)
@@ -387,25 +447,79 @@ func (n *Node) Status() Status {
 }
 
 func (n *Node) watch(ctx context.Context, w *local.IPNBusWatcher) {
-	defer w.Close()
+	defer func() {
+		if w != nil {
+			w.Close()
+		}
+	}()
+	minimum := n.watchRetry
+	if minimum <= 0 {
+		minimum = time.Second
+	}
+	delay := minimum
 	for {
-		notify, err := w.Next()
+		if w != nil {
+			notify, err := w.Next()
+			if err == nil {
+				delay = minimum
+				n.apply(ctx, notify)
+				continue
+			}
+			w.Close()
+			w = nil
+			if ctx.Err() != nil {
+				return
+			}
+			n.monitorLost(err)
+		}
+		if n.openWatch == nil {
+			return
+		} // Unconfigured nodes in unit tests.
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		var err error
+		w, err = n.openWatch(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			log.Printf("IPN bus ended: %v", err)
-			n.update(func(st *Status) { st.Error = "lost contact with the node: " + err.Error() })
-			return
+			n.monitorLost(err)
 		}
-		n.apply(ctx, notify)
+		delay = min(delay*2, 30*time.Second)
 	}
+}
+
+func (n *Node) monitorLost(err error) {
+	log.Printf("IPN bus ended: %v", err)
+	n.update(func(st *Status) {
+		n.routingGeneration++
+		n.refreshSequence++
+		n.watchFailure = "lost contact with the node: " + err.Error()
+		st.Accounts = nil // Revalidate identity on the fresh subscription.
+		st.ExitNodeActive = false
+	})
 }
 
 func (n *Node) apply(ctx context.Context, notify ipn.Notify) {
 	changed := n.update(func(st *Status) {
+		if n.watchFailure != "" && (notify.InitialStatus != nil || notify.State != nil) {
+			if st.Error == n.watchFailure {
+				st.Error = ""
+			}
+			n.watchFailure = ""
+		}
+		if notify.InitialStatus != nil || notify.State != nil || notify.SelfChange != nil || notify.Prefs != nil {
+			n.refreshSequence++
+		}
 		if s := notify.InitialStatus; s != nil {
-			applyIPNStatus(st, s)
+			// No peer map here is not an empty tailnet: exit nodes, peers and
+			// subnet routes come only from the full read below.
+			applyIPNSelf(st, s)
 			n.vetAuthURL(st)
 		}
 		if notify.State != nil {
@@ -446,7 +560,7 @@ func (n *Node) apply(ctx context.Context, notify ipn.Notify) {
 
 	// These notifications can change routing fields without a state transition;
 	// refresh from the authoritative LocalAPI status.
-	if notify.State != nil || notify.SelfChange != nil || notify.Prefs != nil {
+	if notify.InitialStatus != nil || notify.State != nil || notify.SelfChange != nil || notify.Prefs != nil {
 		if n.refresh(ctx) {
 			changed = true
 		}
@@ -461,6 +575,18 @@ func (n *Node) apply(ctx context.Context, notify ipn.Notify) {
 	}
 }
 
+// RefreshStatus retries transient LocalAPI/profile/state-file failures even if
+// no new IPN event arrives. The browser heartbeat calls this outside publication
+// locks; monitoring loss itself is recovered by the subscription retry loop.
+func (n *Node) RefreshStatus() {
+	n.mu.Lock()
+	failedWatch := n.watchFailure != ""
+	n.mu.Unlock()
+	if !failedWatch {
+		n.refresh(context.Background())
+	}
+}
+
 // wantLogin reports whether a logged-out node still needs a login URL.
 func (n *Node) wantLogin() bool {
 	n.mu.Lock()
@@ -468,14 +594,19 @@ func (n *Node) wantLogin() bool {
 	return n.st.State == ipn.NeedsLogin.String() && n.st.AuthURL == "" && !n.loginRequested
 }
 
-// refresh reports whether the status changed.
+// refresh reports whether an authoritative, still-current read changed status.
+// Latest-started wins: even a failed newer read must not revive an older result.
 func (n *Node) refresh(ctx context.Context) bool {
 	n.mu.Lock()
-	read := n.readStatus
-	n.mu.Unlock()
+	read, profiles := n.readStatus, n.readProfiles
 	if read == nil {
+		n.mu.Unlock()
 		return false
 	}
+	generation := n.routingGeneration
+	n.refreshSequence++
+	sequence := n.refreshSequence
+	n.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	s, err := read(ctx)
@@ -483,9 +614,6 @@ func (n *Node) refresh(ctx context.Context) bool {
 		log.Printf("reading node status: %v", err)
 		return false
 	}
-	n.mu.Lock()
-	profiles := n.readProfiles
-	n.mu.Unlock()
 	var accounts []Account
 	haveAccounts := false
 	if profiles != nil {
@@ -497,33 +625,37 @@ func (n *Node) refresh(ctx context.Context) bool {
 			haveAccounts = true
 		}
 	}
-	var restore string
+	var restore, account string
 	changed := n.update(func(st *Status) {
-		applyIPNStatus(st, s)
-		n.vetAuthURL(st)
-		if haveAccounts {
+		if generation != n.routingGeneration || sequence != n.refreshSequence {
+			return // Superseded by a command, a routing notification, or a newer read.
+		}
+		if haveAccounts && !n.accountChanging {
+			current := activeAccountID(accounts)
+			if current != activeAccountID(st.Accounts) {
+				// Never carry another account's selection into this netmap.
+				st.ExitNode = ""
+				st.ExitNodeActive = false
+				delete(n.exitRestored, current)
+				delete(n.exitSelections, current)
+			}
 			st.Accounts = accounts
 		}
-		// Restore only an offer from this account's current tailnet.
-		if st.ExitNode == "" && st.State == ipn.Running.String() {
-			if account := activeAccountID(st.Accounts); account != "" && !n.exitRestored[account] {
-				if id := readStateFile(n.dir, exitNodeFileFor(account)); id != "" {
-					// Do not consume the one restore before the netmap arrives.
-					if slices.ContainsFunc(st.ExitNodes, func(e ExitNode) bool { return e.ID == id }) {
-						restore = id
-						if n.exitRestored == nil {
-							n.exitRestored = map[string]bool{}
-						}
-						n.exitRestored[account] = true
-					}
-				}
+		applyIPNStatus(st, s)
+		n.vetAuthURL(st)
+		// Publish the saved intent *before* Running reaches the extension,
+		// even when this exit node is missing from the netmap entirely.
+		n.keepExitIntent(st)
+		account = activeAccountID(st.Accounts)
+		if st.State == ipn.Running.String() && account != "" && !n.exitRestored[account] {
+			id := readStateFile(n.dir, exitNodeFileFor(account))
+			if id != "" && st.ExitNode == id && slices.ContainsFunc(st.ExitNodes, func(e ExitNode) bool { return e.ID == id }) {
+				restore = id
 			}
 		}
 	})
 	if restore != "" {
-		if err := n.setExitNodePref(ctx, restore); err != nil {
-			log.Printf("restoring the exit node %q: %v", restore, err)
-		}
+		n.restoreExitNode(ctx, account, restore)
 	}
 	return changed
 }
@@ -565,15 +697,24 @@ func applyPeers(st *Status, s *ipnstate.Status) {
 	st.Peers = peers
 }
 
-// applyIPNStatus avoids platform-specific NetMap notifications.
+// applyIPNStatus applies a complete LocalAPI status, peers included.
 func applyIPNStatus(st *Status, s *ipnstate.Status) {
+	applyIPNSelf(st, s)
+	applyExitNodes(st, s)
+	applyPeers(st, s)
+	applySubnetRoutes(st, s)
+}
+
+// applyIPNSelf applies what every status carries, including the peerless
+// initial status of an IPN bus subscription.
+func applyIPNSelf(st *Status, s *ipnstate.Status) {
 	if s.BackendState != "" {
 		st.State = s.BackendState
 	}
 	if t := s.CurrentTailnet; t != nil && t.MagicDNSSuffix != "" {
-		st.Tailnet = t.MagicDNSSuffix
+		st.Tailnet = routing.CleanSuffix(t.MagicDNSSuffix)
 	} else if s.MagicDNSSuffix != "" {
-		st.Tailnet = s.MagicDNSSuffix
+		st.Tailnet = routing.CleanSuffix(s.MagicDNSSuffix)
 	}
 	if s.AuthURL != "" && s.BackendState != ipn.Running.String() {
 		st.AuthURL = s.AuthURL
@@ -593,9 +734,6 @@ func applyIPNStatus(st *Status, s *ipnstate.Status) {
 	if len(s.TailscaleIPs) > 0 && st.SelfIP == "" {
 		st.SelfIP = s.TailscaleIPs[0].String()
 	}
-	applyExitNodes(st, s)
-	applyPeers(st, s)
-	applySubnetRoutes(st, s)
 }
 
 // applySubnetRoutes accepts only approved primary routes; default routes belong
@@ -712,7 +850,8 @@ func applyExitNodes(st *Status, s *ipnstate.Status) {
 	})
 	st.ExitNodes = nodes
 	// Traffic leaves only through a present, online exit node.
-	st.ExitNodeActive = s.ExitNodeStatus != nil && s.ExitNodeStatus.Online
+	st.ExitNodeActive = s.ExitNodeStatus != nil && s.ExitNodeStatus.Online &&
+		(st.ExitNode == "" || string(s.ExitNodeStatus.ID) == st.ExitNode)
 }
 
 // healthWarnings sorts output for stable comparisons and preserves the login
@@ -740,14 +879,104 @@ func healthWarnings(hs *health.State) (warnings []string, loginWarning string) {
 	return warnings, loginWarning
 }
 
+// keepExitIntent runs under mu at every publication boundary, including the
+// early Running/prefs notification that arrives before refresh knows the account.
+func (n *Node) keepExitIntent(st *Status) {
+	account := activeAccountID(st.Accounts)
+	if n.watchFailure != "" {
+		st.State = "Disconnected"
+		st.ExitNodeActive = false
+		st.Error = n.watchFailure
+		return
+	}
+	if n.accountChanging || (st.State == ipn.Running.String() && n.readProfiles != nil && account == "") {
+		// Until the active account is known, its saved exit selection is unknown
+		// too. Starting keeps the extension's inherited kill switch parked.
+		st.State = ipn.Starting.String()
+	}
+	if account != "" {
+		id, known := n.exitSelections[account]
+		if !known && n.dir != "" {
+			name := exitNodeFileFor(account)
+			var data []byte
+			var err error
+			if name == "" {
+				err = errors.New("invalid account id")
+			} else {
+				data, err = os.ReadFile(filepath.Join(n.dir, name))
+			}
+			if (err != nil && !errors.Is(err, os.ErrNotExist)) || (err == nil && strings.TrimSpace(string(data)) == "") {
+				// An unreadable selection is not None. Retry on the next update
+				// without publishing Running or exposing the state path.
+				st.State = ipn.Starting.String()
+				st.ExitNodeActive = false
+				st.Error = exitStateReadError
+				return
+			}
+			id = strings.TrimSpace(string(data))
+			if n.exitSelections == nil {
+				n.exitSelections = map[string]string{}
+			}
+			n.exitSelections[account], known = id, true
+			if st.Error == exitStateReadError {
+				st.Error = ""
+			}
+		}
+		if known {
+			// Delayed prefs may still name the old exit after a successful edit.
+			// They cannot replace confirmed intent or resurrect explicit None.
+			if st.ExitNode != id || id == "" {
+				st.ExitNodeActive = false
+			}
+			st.ExitNode = id
+		}
+	}
+	if st.State != ipn.Running.String() {
+		st.ExitNodeActive = false
+	}
+}
+
+func (n *Node) restoreExitNode(ctx context.Context, account, id string) {
+	n.exitMu.Lock()
+	defer n.exitMu.Unlock()
+	n.mu.Lock()
+	// The selection or account may have changed while the restore waited for
+	// a user command. Recheck before touching the backend preferences.
+	current := activeAccountID(n.st.Accounts)
+	valid := current == account && n.st.State == ipn.Running.String() &&
+		!n.exitRestored[account] && n.st.ExitNode == id &&
+		readStateFile(n.dir, exitNodeFileFor(account)) == id
+	n.mu.Unlock()
+	if !valid {
+		return
+	}
+	if err := n.setExitNodePref(ctx, id); err != nil {
+		log.Printf("restoring the exit node %q: %v", id, err)
+		return // A later refresh retries; the saved intent still blocks browsing.
+	}
+	n.mu.Lock()
+	if n.exitRestored == nil {
+		n.exitRestored = map[string]bool{}
+	}
+	n.exitRestored[account] = true
+	n.mu.Unlock()
+}
+
 // update notifies outside the lock and suppresses unchanged bus updates.
 func (n *Node) update(f func(*Status)) bool {
 	n.mu.Lock()
 	before := n.st
 	f(&n.st)
+	n.keepExitIntent(&n.st)
+	n.controlPinned = n.controlPinned || len(before.Accounts) > 0 || len(n.st.Accounts) > 0
+	changed := !n.st.equal(before)
+	if changed {
+		n.revision++
+		n.st.Revision = n.revision
+	}
 	st := n.st
 	n.mu.Unlock()
-	if st.equal(before) {
+	if !changed {
 		return false
 	}
 	n.onChange(st)
@@ -782,6 +1011,21 @@ func (n *Node) SetWantRunning(up bool) error {
 //
 // Exit-node LAN access stays disabled; private destinations fail closed.
 func (n *Node) SetExitNode(id string) error {
+	if err := n.commitExitNode(id); err != nil {
+		return err
+	}
+	// IPN may confirm the new exit before EditPrefs returns, while the old
+	// intent is still authoritative. Reconcile after persistence so routing
+	// does not wait for an unrelated notification. commitExitNode has released
+	// exitMu: refresh can restore preferences and must not reenter that lock.
+	n.refresh(context.Background())
+	return nil
+}
+
+// commitExitNode releases exitMu before the caller starts reconciliation.
+func (n *Node) commitExitNode(id string) error {
+	n.exitMu.Lock()
+	defer n.exitMu.Unlock()
 	n.mu.Lock()
 	edit := n.editPrefs
 	known := slices.ContainsFunc(n.st.ExitNodes, func(e ExitNode) bool { return e.ID == id })
@@ -798,17 +1042,32 @@ func (n *Node) SetExitNode(id string) error {
 	if err := n.setExitNodePref(ctx, id); err != nil {
 		return err
 	}
-	// Persist per account because tsnet resets preferences at startup.
-	n.mu.Lock()
-	dir := n.dir
-	account := activeAccountID(n.st.Accounts)
-	n.mu.Unlock()
-	if account != "" {
-		if err := writeStateFile(dir, exitNodeFileFor(account), id); err != nil {
-			log.Printf("remembering the exit node: %v", err)
+	// Persist and publish together under mu: an empty prefs notification may
+	// have raced the edit, but it must not resurrect the previous selection.
+	var saveErr error
+	n.update(func(st *Status) {
+		n.routingGeneration++
+		account := activeAccountID(st.Accounts)
+		if account != "" {
+			if err := writeStateFile(n.dir, exitNodeFileFor(account), id); err != nil {
+				saveErr = fmt.Errorf("remembering the exit node: %w", err)
+				return
+			}
+			if n.exitRestored == nil {
+				n.exitRestored = map[string]bool{}
+			}
+			n.exitRestored[account] = true
+			if n.exitSelections == nil {
+				n.exitSelections = map[string]string{}
+			}
+			n.exitSelections[account] = id
 		}
-	}
-	return nil
+		if st.ExitNode != id || id == "" {
+			st.ExitNodeActive = false
+		}
+		st.ExitNode = id
+	})
+	return saveErr
 }
 
 func (n *Node) setExitNodePref(ctx context.Context, id string) error {
@@ -842,7 +1101,11 @@ func (n *Node) SwitchAccount(id string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	n.exitMu.Lock()
+	defer n.finishAccountChange()
 	n.update(func(st *Status) {
+		n.routingGeneration++
+		n.accountChanging = true
 		n.clearAccountState(st)
 		n.loginRequested = false
 	})
@@ -852,9 +1115,37 @@ func (n *Node) SwitchAccount(id string) error {
 	return n.reapplyPrefs(ctx)
 }
 
+// finishAccountChange releases preference restoration only after the backend
+// operation has finished, then reads the actual active account (also on error).
+func (n *Node) finishAccountChange() {
+	n.update(func(st *Status) {
+		n.routingGeneration++
+		n.accountChanging = false
+		// Metadata sampled while SwitchProfile was in flight may still belong
+		// to the previous account. Only a post-transition profile read may
+		// associate the new network status with a saved exit selection.
+		st.Accounts = nil
+		st.ExitNode = ""
+		st.ExitNodeActive = false
+	})
+	n.exitMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	n.refresh(ctx)
+	// NeedsLogin may have arrived while accountChanging kept the node parked.
+	// Do not rely on another bus event to begin this account's login.
+	if n.wantLogin() {
+		if err := n.requestLogin(ctx); err != nil {
+			log.Printf("requesting a login URL after an account change: %v", err)
+		}
+	}
+}
+
 // clearAccountState prevents old-account data surviving until new bus state.
 func (n *Node) clearAccountState(st *Status) {
 	n.loginRefused = false
+	st.State = ipn.Starting.String()
+	st.Accounts = nil
 	st.AuthURL = ""
 	st.Error = ""
 	st.Tailnet = ""
@@ -877,15 +1168,22 @@ func (n *Node) AddAccount(controlURL string) error {
 	add := n.newProfile
 	edit := n.editPrefs
 	pinned := n.controlURL
-	accounts := len(n.st.Accounts)
+	locked := n.controlPinned || len(n.st.Accounts) > 0 || n.watchFailure != "" || n.accountChanging
 	dir := n.dir
 	n.mu.Unlock()
 	if add == nil {
 		return errors.New("node is not started")
 	}
-	// Existing accounts pin the browser profile to one coordination server.
+	// A cleared display list does not establish an empty account store.
 	if controlURL != "" && controlURL != pinned {
-		if accounts > 0 {
+		if !locked {
+			var err error
+			locked, err = hasAccounts(dir)
+			if err != nil {
+				return fmt.Errorf("checking accounts before changing the coordination server: %w", err)
+			}
+		}
+		if locked {
 			shown := pinned
 			if shown == "" {
 				shown = "Tailscale's coordination server"
@@ -903,7 +1201,11 @@ func (n *Node) AddAccount(controlURL string) error {
 	controlURL = pinned
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	n.exitMu.Lock()
+	defer n.finishAccountChange()
 	n.update(func(st *Status) {
+		n.routingGeneration++
+		n.accountChanging = true
 		n.clearAccountState(st)
 		n.loginRequested = false
 	})
